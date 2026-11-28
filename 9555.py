@@ -7833,6 +7833,64 @@ def _guild_dance_speaker_count_for_char(char, now=None):
         return 0
     return len(_guild_dance_speaker_expiries(guild_id, now))
 
+def _guild_dance_window_for_char(char, now=None):
+    """(start, end) of the player's open Gang Dance window, or None.
+
+    Display only: membership and the gang's chosen time slot, without the
+    stage-area check that decides rewards.
+    """
+    if not char:
+        return None
+    now = int(time.time()) if now is None else int(now)
+    activity = CITY_DANCE_CONFIG.get('103', {})
+    try:
+        if int(char.get('level', 1)) < int(activity.get('UnlockLevel', 8) or 8):
+            return None
+        guild_id = int(_guild_id_for_character(char) or 0)
+        guild = GUILD_STATES.get(str(guild_id))
+        member = _guild_member_id(guild, char.get('id', 0)) if guild else None
+        if not member or int(member.get('job', 4)) == 4:
+            return None
+        start_times = [int(v) for v in str(activity.get('StartTime', '')).split('#') if v] or [39600]
+        slot = min(max(1, int(guild.get('dance_slot', 1) or 1)), len(start_times))
+        duration = max(0, int(activity.get('DurationTime', 1800) or 1800))
+        start, active = _guild_daily_activity_window(now, start_times[slot - 1], duration)
+    except (TypeError, ValueError):
+        return None
+    return (int(start), int(start) + duration) if duration and active else None
+
+
+GUILD_DANCE_WINDOW_OPEN = {}  # guild ID -> last seen open/closed state
+
+
+def _guild_dance_timer_tick():
+    """Refresh the phone Dance list for gang members when their Gang Dance opens or closes."""
+    try:
+        now = int(time.time())
+        dance_map = str(CITY_DANCE_CONFIG.get('103', {}).get('MapId', '101'))
+        for char_id, (conn, char) in list(ALL_CONNECTIONS.items()):
+            if not conn or not char or str(char.get('map_id', '')) != dance_map:
+                continue
+            guild_id = int(_guild_id_for_character(char) or 0)
+            if not guild_id:
+                continue
+            is_open = _guild_dance_window_for_char(char, now) is not None
+            key = (guild_id, int(char_id))
+            if GUILD_DANCE_WINDOW_OPEN.get(key) == is_open:
+                continue
+            first_seen = key not in GUILD_DANCE_WINDOW_OPEN
+            GUILD_DANCE_WINDOW_OPEN[key] = is_open
+            if first_seen and not is_open:
+                continue  # map entry already sent the list
+            send_rpc_push_safe(conn, 686, dance_state_info_payload(char, now))
+        for key in list(GUILD_DANCE_WINDOW_OPEN):
+            if key[1] not in ALL_CONNECTIONS:
+                GUILD_DANCE_WINDOW_OPEN.pop(key, None)
+    except Exception as exc:
+        print(f"[GUILD DANCE] timer refresh failed: {exc}")
+    return True
+
+
 def _guild_dance_activity_active_for_char(char, now=None):
     if not char:
         return False
@@ -8098,6 +8156,15 @@ def dance_state_info_payload(char, now=None):
                 (7, speaker_end), (8, 0)
             ])
         guild_id = int(_guild_id_for_character(char) or 0)
+        gang_window = _guild_dance_window_for_char(char, now)
+        if gang_window:
+            gang_start, gang_end = gang_window
+            gang_uuid = 900000000 + guild_id
+            entries[str(gang_uuid)] = encode_sproto([
+                (0, gang_uuid), (1, '103'), (2, gang_start), (3, gang_end),
+                (4, 1), (5, 0), (6, max(0, gang_end - int(now))), (7, gang_end),
+                (8, guild_id)
+            ])
         for speaker in _guild_dance_speaker_expiries(guild_id, now):
             guild_uuid = int(speaker.get('inst_id', 0) or 0)
             guild_speaker_end = int(math.ceil(
@@ -40436,6 +40503,7 @@ def start_server():
     RepeatingTask(1.0, _guild_battle_tick).start()
     RepeatingTask(1.0, _wild_boss_schedule_tick).start()
     RepeatingTask(1.0, _scheduled_activity_chat_tick).start()
+    RepeatingTask(5.0, _guild_dance_timer_tick).start()
     RepeatingTask(10.0, _inventory_expiry_worker_tick).start()
     while True:
         try:
