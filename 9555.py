@@ -16767,6 +16767,25 @@ def _normalise_backpack_item(item, next_index):
         item['inlay'] = item.get('InlayDic', {})
     return item, max(next_index, index_id + 1)
 
+def _apply_backpack_lists_in_place(picked_char, output):
+    """Store rebuilt backpack lists without replacing the live list objects.
+
+    Handlers hold references such as ``bag = picked_char['equip_inventory']``
+    across several steps. When nothing changed (the normal case) the lists are
+    left untouched; otherwise they are updated in place so those references
+    stay valid.
+    """
+    for key, new_list in output.items():
+        current = picked_char.get(key)
+        if not isinstance(current, list):
+            picked_char[key] = new_list
+            continue
+        if (len(current) == len(new_list)
+                and {id(item) for item in current} == {id(item) for item in new_list}):
+            continue  # already normalised: same records, keep the live list
+        current[:] = new_list
+
+
 def ensure_backpack_state(picked_char):
     """Migrate legacy item saves into the seven containers consumed by the APK."""
     bucket_names = ('inventory', 'equip_inventory', 'badge_inventory', 'fashion_inventory',
@@ -16821,7 +16840,7 @@ def ensure_backpack_state(picked_char):
                 output[target].append(item)
 
     _collapse_equipped_slot_duplicates(output)
-    picked_char.update(output)
+    _apply_backpack_lists_in_place(picked_char, output)
     # Retire aliases after migration so a later unequip cannot be undone by an
     # old duplicate field on the next login.
     for legacy_key in legacy_keys_to_remove:
@@ -17111,6 +17130,51 @@ def push_backpack_item_update(send_rpc_push, container_type, item_or_none, index
     if item_or_none is not None:
         fields.append((2, _gameitem_sproto(item_or_none)))
     send_rpc_push(525, encode_sproto(fields))
+
+
+LOST_EQUIPMENT_RESTORES = {
+    # character ID -> records deleted by the backpack-rebuild race (2026-11-28)
+    '34302327': [{
+        'amount': 1, 'appraise': 1, 'bindflag': True, 'id': '10701',
+        'index_id': 10167, 'inlay': {}, 'level': 80,
+        'parm': [0, 0, 0, 0, 0, 1, 0, 0], 'quality': 3,
+        'random_attri': {
+            str(slot): {'0': slot, '3': 0, '4': f'1300{slot}', '5': '1001'}
+            for slot in range(1, 7)
+        },
+    }],
+}
+
+
+def restore_lost_equipment_once(picked_char):
+    """Give back equipment lost to the backpack-rebuild race, once per character."""
+    char_id = str(picked_char.get('id', ''))
+    records = LOST_EQUIPMENT_RESTORES.get(char_id)
+    if not records or picked_char.get('lost_equipment_restored_20261128'):
+        return False
+    with get_character_transaction_lock(picked_char):
+        if picked_char.get('lost_equipment_restored_20261128'):
+            return False
+        ensure_backpack_state(picked_char)
+        owned_ids = {str(item.get('id', '')) for key in ('equipped_equip', 'equip_inventory')
+                     for item in picked_char.get(key, [])}
+        used_index = {int(item.get('index_id', -1)) for key in (
+            'inventory', 'equip_inventory', 'badge_inventory', 'fashion_inventory',
+            'equipped_equip', 'equipped_badges', 'equipped_fashion')
+            for item in picked_char.get(key, [])}
+        restored = []
+        for record in records:
+            if str(record['id']) in owned_ids:
+                continue  # already back (e.g. restored by hand)
+            item = json.loads(json.dumps(record))
+            if int(item['index_id']) in used_index:
+                item['index_id'] = allocate_backpack_index(picked_char)
+            picked_char['equip_inventory'].append(item)
+            restored.append(item['id'])
+        picked_char['lost_equipment_restored_20261128'] = True
+        save_chars(all_accounts_chars)
+    print(f"[RESTORE] lost equipment returned player={char_id} items={restored}")
+    return True
 
 
 def resync_equipment_view(picked_char, send_rpc_push):
@@ -30005,6 +30069,7 @@ def client_handler(conn, addr):
                     # quota; initialize its count, limit, and reward on login.
                     send_rpc_push(692, video_reward_sync_payload(picked_char))
 
+                    restore_lost_equipment_once(picked_char)
                     # Sync every player bag through its client-owned container
                     # protocol: item 611, equipment 592, badge 604, fashion 616.
                     sync_all_backpacks(picked_char, send_rpc_push)
