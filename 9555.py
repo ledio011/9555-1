@@ -6217,11 +6217,19 @@ def snapshot_activity_return_location(char, source_map=None):
     return True
 
 
-def configured_map_relife_position(map_id):
+def configured_map_relife_position(map_id, char=None):
     """Return a configured revive point, or the map birth point."""
     positions = map_config_position_list(map_id, 'relife_pos')
     if str(map_id) in SURVIVE_BATTLE_NPC_MAP_IDS and positions:
         return list(random.choice(positions))
+    if str(map_id) == '1501' and char is not None and len(positions) >= 2:
+        # Gang Battle: each gang revives at its own base, the same point it
+        # entered at (odd team index = first gang = point 0), never the enemy's.
+        try:
+            team_index = int(char.get('_guild_battle_team_index', 1) or 1)
+        except (TypeError, ValueError):
+            team_index = 1
+        return list(positions[0 if team_index % 2 == 1 else 1])
     return list(positions[0]) if positions else configured_map_birth_position(map_id)
 
 def _random_attr_field(entry, field_tag, field_name):
@@ -36330,7 +36338,7 @@ def client_handler(conn, addr):
                             current_pos = picked_char.get('pos') or default_map_spawn_position(current_map)
                             pos = (list(current_pos) if is_inplace
                                    and is_map_position_within_bounds(current_map, current_pos)
-                                   else configured_map_relife_position(current_map))
+                                   else configured_map_relife_position(current_map, picked_char))
                             picked_char['pos'] = pos
                             record_pvp_position(picked_char)
                             picked_char.pop('_pending_relife', None)
