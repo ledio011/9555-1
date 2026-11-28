@@ -17112,6 +17112,29 @@ def push_backpack_item_update(send_rpc_push, container_type, item_or_none, index
         fields.append((2, _gameitem_sproto(item_or_none)))
     send_rpc_push(525, encode_sproto(fields))
 
+
+def resync_equipment_view(picked_char, send_rpc_push):
+    """Make the APK's equipment bag (0) and equipped pack (1) match the server exactly.
+
+    The APK finds items by index ID and, when an ID is unknown, writes into the
+    first empty slot instead; with its 6 equipped slots full that update is
+    silently dropped. Once the two sides disagree about which weapon is
+    equipped, every swap moves the server's real weapon while the game keeps
+    showing the old one, and the equipped item vanishes from view. Clear any
+    stale copy of each item from the container it is NOT in, then re-send both
+    containers, so a single equip (or a login) always heals the view.
+    """
+    bag = list(picked_char.get('equip_inventory', []))
+    equipped = list(picked_char.get('equipped_equip', []))
+    for item in bag:
+        push_backpack_item_update(send_rpc_push, 1, None, item.get('index_id'))
+    for item in equipped:
+        push_backpack_item_update(send_rpc_push, 0, None, item.get('index_id'))
+    for item in equipped:
+        push_backpack_item_update(send_rpc_push, 1, item)
+    for item in bag:
+        push_backpack_item_update(send_rpc_push, 0, item)
+
 def consume_backpack_item(picked_char, item_id, amount, send_rpc_push, container_type=2):
     """Consume a known item stack safely and send the client's item update."""
     try:
@@ -29985,6 +30008,7 @@ def client_handler(conn, addr):
                     # Sync every player bag through its client-owned container
                     # protocol: item 611, equipment 592, badge 604, fashion 616.
                     sync_all_backpacks(picked_char, send_rpc_push)
+                    resync_equipment_view(picked_char, send_rpc_push)
 
                     # 510: initial stats sync
                     sync_char_attrs_rpc(conn, picked_char)
@@ -31896,6 +31920,7 @@ def client_handler(conn, addr):
                                     picked_char.get('skill_positions', {})
                                 )
                                 send_rpc_push(540, encode_sproto([(0, smap), (1, False)]))
+                        resync_equipment_view(picked_char, send_rpc_push)
                 send_rpc_response(session)
 
             elif msg == 167: # equip_enhance: enhance the equipped item slot
