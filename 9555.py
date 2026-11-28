@@ -7703,8 +7703,13 @@ def settle_personal_dance(char, now=None, stop=False, expected_run_id=None):
                     if not reward_push(638, encode_sproto([(0, popup_items)])):
                         print(f"[DANCE REWARD] popup delivery failed char={char_id} dance={earned_dance_id}")
                 print(f"[DANCE REWARD] char={char_id} dance={earned_dance_id} intervals={earned_intervals} rewards={reward_entries}")
-        if accrued or stop or not runtime.get('running'):
+        if stop or not runtime.get('running'):
             save_chars(all_accounts_chars)
+        elif accrued:
+            # Per-interval dance rewards (every 1-2 s per dancer) join the
+            # batched save; a full write of every account per tick kept the
+            # server saving ~57 s of every minute during Gang Dance.
+            schedule_character_db_save()
     if stop or not runtime.get('running'):
         cancel_personal_dance_reward_timer(char_id)
     return runtime
@@ -25093,12 +25098,21 @@ def _wild_boss_record_attempt_event(char, boss_id, event_start, charge):
     return True
 
 
-def _wild_boss_stage_for_level(requested_row, player_level):
+# Raid Boss: everyone of the same level band shares ONE scene (the PvP stage),
+# whichever mode they pick, so PvE and PvP players see and meet each other.
+WILD_BOSS_SHARED_PVP_MODE = 1
+
+
+def _wild_boss_stage_for_level(requested_row, player_level, shared=False):
     try:
         requested_pvp = int(requested_row.get('pvp', 0) or 0)
         player_level = int(player_level)
     except (AttributeError, TypeError, ValueError):
         return None
+    if shared and any(int(row.get('pvp', 0) or 0) == WILD_BOSS_SHARED_PVP_MODE
+                      and int(row.get('type', 0) or 0) == 5
+                      for row in WILD_BOSS_CONFIG.values()):
+        requested_pvp = WILD_BOSS_SHARED_PVP_MODE
     return next((
         row for row in WILD_BOSS_CONFIG.values()
         if int(row.get('type', 0) or 0) == 5
@@ -25115,7 +25129,7 @@ def _wild_boss_entry_check(char, boss_id, now=None):
     now = int(time.time() if now is None else now)
     requested_boss_id = str(boss_id)
     level = int(char.get('level', 1) or 1)
-    stage_row = _wild_boss_stage_for_level(row, level)
+    stage_row = _wild_boss_stage_for_level(row, level, shared=True)
     if not stage_row:
         return False, 'level', row, 0
     row = stage_row
