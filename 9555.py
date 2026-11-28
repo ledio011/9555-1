@@ -286,6 +286,8 @@ PRISON_NPC_AI_TASK = None
 PRISON_NPC_AI_LOCK = threading.Lock()
 PRISON_NPC_TASK_LOCK = threading.Lock()
 PRISON_NPC_DEATH_ANIMATION_SECONDS = 4.5
+PRISON_NPC_AOI_REFRESH_AT = 0.0
+PRISON_NPC_SPEC_CACHE = {}  # (map, level, owner, warehouse battle) -> spawn specs (MonsterData is static)
 SLUM_NPC_AI_STATES = {}
 SLUM_NPC_AI_LOCK = threading.RLock()
 SLUM_NPC_AI_TASK = None
@@ -11784,7 +11786,9 @@ def _on_npc_killed_locked(conn, send_rpc_push, picked_char, inst_id, npcid, gran
                         grant_item_rewards(
                             picked_char, [("2002", 0, honor_reward)],
                             conn, send_rpc_push, save=False)
-                        save_chars(all_accounts_chars)
+                        # Batched with the other per-hit/per-kill changes (every ~2 s)
+                        # instead of a full write of every account per kill.
+                        schedule_character_db_save()
                         display_rewards = [
                             encode_sproto([
                                 (0, "2002"), (1, honor_reward), (3, 0)
@@ -12071,6 +12075,27 @@ def _guild_boss_skill_range(skill, attack_distance):
         effect_range = trace_distance
     return max(attack_distance, trace_distance, effect_range), area_type, param1, param2
 
+def _boss_pick_target(state, targets, now):
+    """Pick a boss target among (distance, member) pairs inside lock range.
+
+    The boss keeps its current target for 4-6 seconds, then switches to another
+    player in range, so a group shares the pressure instead of one player
+    being locked until death. A lost target is replaced by the nearest player.
+    """
+    current = int(state.get('ai_target_id', 0) or 0)
+    keep = next((entry for entry in targets if int(entry[1][0]) == current), None)
+    if keep is not None and now < float(state.get('ai_target_until', 0) or 0):
+        return keep
+    if keep is None:
+        pick = min(targets, key=lambda entry: entry[0])
+    else:
+        others = [entry for entry in targets if int(entry[1][0]) != current]
+        pick = random.choice(others) if others else keep
+    state['ai_target_id'] = int(pick[1][0])
+    state['ai_target_until'] = now + random.uniform(4.0, 6.0)
+    return pick
+
+
 def _guild_boss_ai_tick_locked(runtime_key, runtime):
     guild = GUILD_STATES.get(str(runtime['guild_id']))
     boss_id = runtime['boss_id']
@@ -12135,7 +12160,8 @@ def _guild_boss_ai_tick_locked(runtime_key, runtime):
     if not targets:
         _schedule_guild_boss_tick(runtime_key, runtime)
         return
-    distance, (target_id, target_conn, target_char) = min(targets, key=lambda item: item[0])
+    distance, (target_id, target_conn, target_char) = _boss_pick_target(
+        runtime, targets, time.time())
     px, pz = member_pos((target_id, target_conn, target_char))
     dx, dz = px - mx, pz - mz
 
@@ -12762,6 +12788,27 @@ def warehouse_sneak_record_kill_reward(picked_char, inst_id, rewards):
 
 def prison_npc_specs(map_id, player_level=1, player_id=None,
                      warehouse_battle=False):
+    map_str = str(map_id)
+    try:
+        cache_level = (max(1, min(PLAYER_MAX_LEVEL, int(player_level)))
+                       if map_str in SURVIVE_BATTLE_NPC_MAP_IDS else 1)
+    except (TypeError, ValueError):
+        cache_level = 1
+    cache_key = (map_str, cache_level,
+                 player_id if map_str == WAREHOUSE_SNEAK_COPY_ID else None,
+                 bool(warehouse_battle))
+    cached = PRISON_NPC_SPEC_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    specs = _build_prison_npc_specs(map_str, player_level, player_id, warehouse_battle)
+    if len(PRISON_NPC_SPEC_CACHE) > 4096:
+        PRISON_NPC_SPEC_CACHE.clear()
+    PRISON_NPC_SPEC_CACHE[cache_key] = specs
+    return specs
+
+
+def _build_prison_npc_specs(map_id, player_level=1, player_id=None,
+                            warehouse_battle=False):
     specs = []
     map_str = str(map_id)
     if map_str == WAREHOUSE_SNEAK_COPY_ID and not warehouse_battle:
@@ -12883,11 +12930,14 @@ def prison_npc_visible_connections(slot_key, inst_id):
     visible = []
     slot = PRISON_NPC_SHARED_SLOTS.get(str(slot_key), {})
     owner_id = slot.get("owner_id")
+    by_conn = None
     for conn_key, tracked in list(PRISON_NPC_AOI_TRACK.items()):
         if int(tracked.get(slot_key, 0) or 0) != int(inst_id):
             continue
-        entry = next(((conn, char) for conn, char in ALL_CONNECTIONS.values()
-                      if conn and id(conn) == conn_key), None)
+        if by_conn is None:
+            by_conn = {id(conn): (conn, char)
+                       for conn, char in list(ALL_CONNECTIONS.values()) if conn}
+        entry = by_conn.get(conn_key)
         if (entry and (owner_id is None
                        or int(entry[1].get("id", 0) or 0) == int(owner_id))
                 and str(entry[1].get("map_id", "")) in PRISON_NPC_AOI_MAP_IDS
@@ -13880,7 +13930,7 @@ def _prison_npc_ai_tick():
         return True
     try:
         now = time.time()
-        players = []
+        players_by_map = {}
         for char_id, (conn, char) in list(ALL_CONNECTIONS.items()):
             if (not conn or not char
                     or str(char.get("map_id", "")) not in PRISON_NPC_AOI_MAP_IDS
@@ -13889,7 +13939,8 @@ def _prison_npc_ai_tick():
                 continue
             try:
                 pos = char.get("pos") or default_map_spawn_position(char.get("map_id"))
-                players.append((int(char_id), conn, char, int(pos[0]), int(pos[2])))
+                players_by_map.setdefault(str(char.get("map_id", "")), []).append(
+                    (int(char_id), conn, char, int(pos[0]), int(pos[2])))
             except (TypeError, ValueError, IndexError):
                 continue
 
@@ -13908,10 +13959,16 @@ def _prison_npc_ai_tick():
             npc_cfg = NPC_CONFIG.get(npc_id, {})
             map_id = str(snapshot.get("map_id", ""))
             owner_id = snapshot.get("owner_id")
+            # Only players standing on this monster's own map can be seen,
+            # chased or hit (coordinates of different maps overlap).
             slot_players = [
-                player for player in players
+                player for player in players_by_map.get(map_id, ())
                 if owner_id is None or player[0] == int(owner_id)
             ]
+            if not slot_players and not snapshot.get("target_id") and not snapshot.get("moving"):
+                # Nobody on this map: nothing to chase, no patrol to show.
+                if not snapshot.get("patrol_path"):
+                    continue
             is_survival_map = map_id in SURVIVE_BATTLE_NPC_MAP_IDS
             is_open_world_map = map_id in OPEN_WORLD_NPC_MAP_IDS
             ai_cfg = AI_DATA_CONFIG.get(str(npc_cfg.get("ai_data_id") or ""), {})
@@ -14118,7 +14175,7 @@ def _prison_npc_ai_tick():
             victims = [target]
             if area_type in (3, 4) and area_radius > 0:
                 half_angle = area_angle / 2.0 if 0 < area_angle < 360 else 180.0
-                for candidate in players:
+                for candidate in slot_players:
                     if candidate[0] == target_id:
                         continue
                     ox, oz = candidate[3] / 100.0, candidate[4] / 100.0
@@ -14184,11 +14241,14 @@ def _prison_npc_ai_tick():
                     send_rpc_push_safe(victim_conn, 618, offer)
                     save_chars(all_accounts_chars)
 
-        for peer_conn, peer_char in list(ALL_CONNECTIONS.values()):
-            if (peer_conn and peer_char
-                    and str(peer_char.get("map_id", "")) in PRISON_NPC_AOI_MAP_IDS):
-                update_prison_npc_aoi(
-                    peer_conn, str(peer_char.get("map_id", "")), peer_char)
+        global PRISON_NPC_AOI_REFRESH_AT
+        if now >= PRISON_NPC_AOI_REFRESH_AT:
+            PRISON_NPC_AOI_REFRESH_AT = now + 1.0
+            for peer_conn, peer_char in list(ALL_CONNECTIONS.values()):
+                if (peer_conn and peer_char
+                        and str(peer_char.get("map_id", "")) in PRISON_NPC_AOI_MAP_IDS):
+                    update_prison_npc_aoi(
+                        peer_conn, str(peer_char.get("map_id", "")), peer_char)
     except Exception as exc:
         print(f"[PRISON NPC AI] tick failed: {exc}")
     finally:
@@ -22036,6 +22096,7 @@ def advance_missions(picked_char, send_rpc_push, event, target_id=None, die_type
                      map_id=None):
     """Apply one authoritative gameplay event to every active mission."""
     updated = False
+    mission_completed = False
     daily_mission_completed = False
     for mid, mdata in picked_char.get('active_missions', {}).items():
         if mdata.get('state') != 1:
@@ -22227,6 +22288,7 @@ def advance_missions(picked_char, send_rpc_push, event, target_id=None, die_type
 
         if progress >= required:
             mdata['state'] = 2
+            mission_completed = True
             if send_rpc_push is not None:
                 send_rpc_push(523, encode_sproto([(0, mid), (1, 2)]))
             if int(cfg.get('class', 0) or 0) == 0:
@@ -22265,7 +22327,10 @@ def advance_missions(picked_char, send_rpc_push, event, target_id=None, die_type
     # When called from EXP dungeon wave completion, skip save/sync to batch at dungeon completion
     skip_save = picked_char.get('_skip_mission_save', False)
     if updated and not skip_save:
-        save_chars(all_accounts_chars)
+        if mission_completed or daily_mission_completed:
+            save_chars(all_accounts_chars)
+        else:
+            schedule_character_db_save()  # progress only: batched save
         if send_rpc_push is not None:
             send_rpc_push(519, sync_mission_data(picked_char))
     return updated
@@ -25405,10 +25470,10 @@ def _wild_boss_ai_tick_locked(key, record):
             targets.append((distance, member))
     if not targets:
         return
-    distance, (target_id, _target_conn, target_char) = min(
-        targets, key=lambda item: item[0])
-
     now = time.time()
+    distance, (target_id, _target_conn, target_char) = _boss_pick_target(
+        record, targets, now)
+
     if now < float(record.get('ai_next_attack_at', 0.0)):
         return
     ready = [
@@ -33572,6 +33637,7 @@ def client_handler(conn, addr):
                             if not hit:
                                 server_dmg = 0
                                 calc_cri = False
+                            server_dmg = min(int(server_dmg), max(0, int(client_dmg)))
 
                     old_hp = max(0, int(picked_char.get('hp', 0)))
                     new_hp = max(0, old_hp - server_dmg)
