@@ -27376,7 +27376,7 @@ def _guild_battle_match_for_char(char):
         }
 
 
-def _guild_battle_score_info_bytes(char):
+def _guild_battle_score_info_bytes(char, viewer_side=False):
         record = _guild_battle_match_for_char(char)
         if not record:
             return encode_sproto([
@@ -27410,6 +27410,15 @@ def _guild_battle_score_info_bytes(char):
         self_player = match.get('players', {}).get(str(int(char.get('id', 0) or 0)), {})
         winner_id = int(match.get('winner_id', 0) or 0)
         win = int(winner_id == int(guild_ids[0])) if winner_id else 0
+        try:
+            viewer_guild = int(char.get('_guild_battle_guild_id', 0) or 0)
+        except (TypeError, ValueError):
+            viewer_guild = 0
+        if viewer_side and viewer_guild and viewer_guild == int(guild_ids[1]):
+            # The battle HUD always labels score1 as "ours": the second gang
+            # must receive its own score first (the result screen, 668, keeps
+            # the fixed order because the client flips it for the red team).
+            first_score, second_score = second_score, first_score
         return encode_sproto([
             (0, player_info), (1, first_score), (2, second_score),
             (3, int(self_player.get('kill_num', 0) or 0)),
@@ -27418,6 +27427,107 @@ def _guild_battle_score_info_bytes(char):
             (7, win), (8, int(first.get('icon', 0) or 0)),
             (9, int(second.get('icon', 0) or 0)),
         ])
+
+
+# Gang Battle rewards (GuildBattleData drop rows 37xxx are not in the client export;
+# items follow its preview row 800001: Class 8 armor, Contribution, Honor, World Speaker).
+GUILD_BATTLE_REWARDS = {
+    'win':  [('2002', 0, 300), ('1004', 0, 200)],
+    'lose': [('2002', 0, 100), ('1004', 0, 60)],
+    1: [('8008', 0, 1), ('5026', 0, 3), ('2002', 0, 1000), ('1004', 0, 600)],
+    2: [('5026', 0, 2), ('2002', 0, 600), ('1004', 0, 400)],
+    3: [('5026', 0, 1), ('2002', 0, 400), ('1004', 0, 250)],
+}
+GUILD_BATTLE_RETURN_DELAY_SECONDS = 60
+
+
+def _guild_battle_send_reward_mail(char_id, title, context, rewards):
+    char = _guild_char_by_id(char_id)
+    if not char:
+        return False
+    items = [{'itemId': str(item_id), 'count': int(amount), 'quality': int(quality)}
+             for item_id, quality, amount in rewards
+             if int(amount) > 0 and str(item_id) in ITEM_CONFIG]
+    if not items:
+        return False
+    now = int(time.time())
+    mail = {
+        'mailId': next_mail_id(), 'sendertype': 0, 'title': title,
+        'senderTime': now, 'receiveId': int(char_id), 'readTime': 0,
+        'context': context, 'mailState': 0, 'sortTime': now,
+        'items': items, 'expireday': 7,
+    }
+    with get_character_transaction_lock(char):
+        char.setdefault('mails', []).append(mail)
+    send_push_to_char(int(char_id), 531, build_mail_update(mail))
+    return True
+
+
+def _guild_battle_match_participants(match):
+    """Player IDs (str) who entered or scored in this match, with their gang ID."""
+    out = {}
+    for player_id, guild_id in (match.get('entered') or {}).items():
+        out[str(player_id)] = int(guild_id or 0)
+    for player_id, player in (match.get('players') or {}).items():
+        out[str(player_id)] = int(player.get('guild_id', 0) or 0)
+    return out
+
+
+def _guild_battle_pay_round_rewards(event, round_number):
+    """Win/lose mail for everyone who fought this round; final ranks after round 3."""
+    paid = event.setdefault('rewards_paid', {})
+    key = str(round_number)
+    if paid.get(key):
+        return
+    matches = event.get('rounds', {}).get(key, {}).get('matches', {})
+    for match in matches.values():
+        winner_id = int(match.get('winner_id', 0) or 0)
+        for player_id, guild_id in _guild_battle_match_participants(match).items():
+            won = bool(winner_id and guild_id == winner_id)
+            _guild_battle_send_reward_mail(
+                player_id, 'Gang Battle ' + ('Victory' if won else 'Reward'),
+                f"Gang Battle round {round_number}: your gang "
+                f"{'won' if won else 'lost'}. Thank you for fighting!",
+                GUILD_BATTLE_REWARDS['win' if won else 'lose'])
+    if int(round_number) == 3:
+        fighters = {}
+        for round_state in event.get('rounds', {}).values():
+            for match in round_state.get('matches', {}).values():
+                for player_id, guild_id in _guild_battle_match_participants(match).items():
+                    fighters.setdefault(guild_id, set()).add(player_id)
+        ranked = _guild_battle_round_teams(event, 4)
+        for place, team in enumerate(ranked[:3], 1):
+            for player_id in sorted(fighters.get(int(team['id']), ())):
+                _guild_battle_send_reward_mail(
+                    player_id, f"Gang Battle Rank {place}",
+                    f"Your gang {team.get('name', '')} finished #{place} in this week's Gang Battle!",
+                    GUILD_BATTLE_REWARDS[place])
+    paid[key] = int(time.time())
+    save_chars(all_accounts_chars)
+
+
+def _guild_battle_return_player(conn, char, send_rpc_push):
+    """Send a player back to where they entered Gang Battle, fully healed."""
+    return_map = str(char.get('_guild_battle_return_map') or '101')
+    if return_map == '1501' or return_map not in MAP_CONFIG:
+        return_map = '101'
+    return_pos = char.get('_guild_battle_return_pos') or default_map_spawn_position(return_map)
+    try:
+        char['hp'] = get_character_stats(char)['hp_max']
+    except Exception:
+        pass
+    char.pop('_pending_relife', None)
+    send_rpc_push(629, encode_sproto([(0, int(time.time())), (1, 2)]))
+    start_map_transition(conn, char, return_map, send_rpc_push, override_pos=list(return_pos))
+
+
+def _guild_battle_return_match_players(match_key):
+    for conn, char in _guild_battle_online_players(match_key):
+        try:
+            _guild_battle_return_player(
+                conn, char, lambda tag, data, c=conn: send_rpc_push_safe(c, tag, data))
+        except Exception as exc:
+            print(f"[GUILD BATTLE] auto-return failed player={char.get('id')}: {exc}")
 
 
 def _guild_battle_online_players(match_key):
@@ -27454,6 +27564,24 @@ def _guild_battle_tick():
                             (0, _guild_battle_score_info_bytes(char))
                         ])
                         send_rpc_push_safe(conn, 668, payload)
+                    timer = threading.Timer(
+                        GUILD_BATTLE_RETURN_DELAY_SECONDS,
+                        _guild_battle_return_match_players, args=(match_key,))
+                    timer.daemon = True
+                    timer.start()
+                try:
+                    _guild_battle_pay_round_rewards(event, round_number)
+                    _save_guild_battle_state()
+                except Exception as exc:
+                    print(f"[GUILD BATTLE] reward payout failed round={round_number}: {exc}")
+            elif (now >= end and int(round_state.get('finished_at', 0) or 0)
+                    and not event.get('rewards_paid', {}).get(str(round_number))):
+                # Rounds that finished before rewards existed: pay them once.
+                try:
+                    _guild_battle_pay_round_rewards(event, round_number)
+                    _save_guild_battle_state()
+                except Exception as exc:
+                    print(f"[GUILD BATTLE] catch-up payout failed round={round_number}: {exc}")
             elif start + wait_time <= now < end:
                 existing_matches = _guild_battle_round_matches(event, round_number)
                 existing_count = len(existing_matches)
@@ -27471,6 +27599,7 @@ def _guild_battle_tick():
                     if players:
                         for conn, _char in players:
                             send_rpc_push_safe(conn, 670, encode_sproto([]))
+                            send_rpc_push_safe(conn, 629, encode_sproto([(0, end), (1, 2)]))
                         scene['start_sent'] = True
         return True
 
@@ -27488,7 +27617,10 @@ def _guild_battle_finalize_round(event, round_number, now=None):
         scores = match.setdefault('scores', {})
         first_score = int(scores.get(str(first_id), 0) or 0)
         second_score = int(scores.get(str(second_id), 0) or 0)
-        if first_score == second_score:
+        present = set(_guild_battle_match_participants(match).values())
+        if first_score == second_score and (first_id in present) != (second_id in present):
+            winner_id = first_id if first_id in present else second_id
+        elif first_score == second_score:
             first = _guild_battle_team_by_id(event, first_id) or {}
             second = _guild_battle_team_by_id(event, second_id) or {}
             winner_id = first_id if int(first.get('power', 0) or 0) >= int(
@@ -28378,6 +28510,17 @@ def handle_guild_request(conn, char, msg, body, send_rpc_push, send_rpc_response
             start_map_transition(
                 conn, char, entry['cfg'].get('map_id', '1501'), send_rpc_push,
                 override_pos=births[spawn_index])
+            with GUILD_BATTLE_STATE_LOCK:
+                entry['match'].setdefault('entered', {})[str(char_id)] = int(entry['guild_id'])
+                _save_guild_battle_state()
+            gb_round_start = _guild_battle_round_start(
+                entry['event']['selection_start'], entry['round'], entry['cfg'])
+            gb_wait = int(entry['cfg'].get('wait_time', 10) or 0)
+            gb_end = gb_round_start + gb_wait + int(entry['cfg'].get('duration', 1800) or 0)
+            if int(time.time()) < gb_round_start + gb_wait:
+                send_rpc_push(629, encode_sproto([(0, gb_round_start + gb_wait), (1, 1)]))
+            else:
+                send_rpc_push(629, encode_sproto([(0, gb_end), (1, 2)]))
             with GUILD_BATTLE_SCENE_LOCK:
                 GUILD_BATTLE_SCENES.setdefault(
                     entry['match_key'], {'start_sent': False, 'npcs': {}})
@@ -28397,7 +28540,7 @@ def handle_guild_request(conn, char, msg, body, send_rpc_push, send_rpc_response
 
     elif msg == 291:  # req_guild_score_info
         send_rpc_push(667, encode_sproto([
-            (0, _guild_battle_score_info_bytes(char))
+            (0, _guild_battle_score_info_bytes(char, viewer_side=True))
         ]))
 
     elif msg == 290:  # guild_battle_guess
@@ -38677,6 +38820,16 @@ def client_handler(conn, addr):
                     conn.sendall(struct.pack(">H", len(pf)) + pf)
 
             elif msg == 108: # leave_copy_scene
+                if (picked_char and str(picked_char.get('map_id', '')) == '1501'
+                        and is_current_character_connection(conn, picked_char)):
+                    # Gang Battle is not a copy scene: return the player to
+                    # where they entered (previously this was refused and
+                    # players were stuck in the battle map).
+                    _guild_battle_return_player(conn, picked_char, send_rpc_push)
+                    if session is not None:
+                        ph = encode_sproto([(1, session)]); pf = sproto_pack(ph + encode_sproto([]))
+                        conn.sendall(struct.pack(">H", len(pf)) + pf)
+                    continue
                 if picked_char:
                     # Security: Validate player is actually in a copy scene before processing leave
                     in_copy = picked_char.get('active_copy_id') is not None
