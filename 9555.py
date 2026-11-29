@@ -29397,9 +29397,11 @@ XMAS_GIFT_CONFIG = {
     'start': 1798156800,           # 2026-12-25 00:00 UTC: the plaza and the gift appear for everyone
     'map_id': '109',               # Gotham City
     'daily': True,                 # one gift per day, resets with the shop (03:00 UTC)
-    # TESTING: these character names may open the gift any time and without a daily limit
-    # (remove the names when testing is done)
+    # TESTING: these character names can open the gift before 25 Dec, and instead of the daily
+    # reset their gift comes back 'test_cooldown' seconds after opening (0 = no limit at all).
+    # Remove the names when testing is done.
     'test_names': ['Evan_722'],
+    'test_cooldown': 120,
     # item id, amount ('lv2' = 2 x player level, so Lv.80 -> 160), chance in % (total 100)
     'rewards': [
         ('3001', 'lv2', 23.7, 'Spare Parts'),
@@ -29423,9 +29425,17 @@ def _xmas_gift_next_reset(now=None):
     return (day + 1) * 86400 + 3 * 3600
 
 
+def _xmas_gift_next(char):
+    """Epoch when this character's gift is available again (0 = no limit)."""
+    if _xmas_gift_tester(char):
+        cooldown = int(XMAS_GIFT_CONFIG.get('test_cooldown', 0) or 0)
+        return int(char.get('xmas_gift_time', 0) or 0) + cooldown if cooldown > 0 else 0
+    return _xmas_gift_next_reset()
+
+
 def _xmas_gift_ready(char):
     if _xmas_gift_tester(char):
-        return True
+        return int(time.time()) >= _xmas_gift_next(char)
     if int(time.time()) < int(XMAS_GIFT_CONFIG['start']):
         return False
     if not XMAS_GIFT_CONFIG.get('daily', True):
@@ -29452,7 +29462,7 @@ def handle_xmas_gift(picked_char, arg, conn, send_rpc_push, conn_id=None):
     def state_lines():
         tester = _xmas_gift_tester(picked_char)
         return ['xmas', 'op=state', f"ready={1 if _xmas_gift_ready(picked_char) else 0}",
-                f"next={0 if tester else _xmas_gift_next_reset()}", f"start={int(XMAS_GIFT_CONFIG['start'])}",
+                f"next={_xmas_gift_next(picked_char)}", f"start={int(XMAS_GIFT_CONFIG['start'])}",
                 f"test={1 if tester else 0}"]
     if arg != 'open':
         _lucky_spin_push(send_rpc_push, state_lines())
@@ -29466,6 +29476,7 @@ def handle_xmas_gift(picked_char, arg, conn, send_rpc_push, conn_id=None):
             return
         item_id, amount, name = _xmas_gift_roll(picked_char)
         picked_char['xmas_gift_stamp'] = str(current_daily_stamp())
+        picked_char['xmas_gift_time'] = int(time.time())
         grant_item_rewards(picked_char, [(item_id, 0, amount)], conn, send_rpc_push, save=False)
         save_chars(all_accounts_chars)
         sync_currency_attrs_rpc(conn, picked_char, conn_id)
