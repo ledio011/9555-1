@@ -101,7 +101,7 @@ CHAR_DB = persistent_state_path("characters_final.json")
 BAK_DB = persistent_state_path("characters_final.json.bak")
 TMP_DB = CHAR_DB + ".tmp"
 RESOURCE_ROOT = os.path.join(SCRIPT_DIR, "assets")
-RESOURCE_DATA_VERSION = 213  # bump whenever files in the resource folder change so phones re-check
+RESOURCE_DATA_VERSION = 214  # bump whenever files in the resource folder change so phones re-check
 RESOURCE_FOLDER = "RES_205"  # folder under assets/ that holds the updater files for every version
 server_session_counter = 8000
 GLOBAL_INST_COUNTER = 3000000
@@ -29400,7 +29400,7 @@ XMAS_GIFT_CONFIG = {
     'daily': True,                 # one gift per day, resets with the shop (03:00 UTC)
     # TESTING: these character names can open the gift before 25 Dec (still once per day).
     # Remove the names when testing is done.
-    'test_names': ['Evan_722'],
+    'test_names': [],
     # item id, amount ('lv2' = 2 x player level, so Lv.80 -> 160), chance in % (total 100)
     'rewards': [
         ('3001', 'lv2', 23.7, 'Spare Parts'),
