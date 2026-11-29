@@ -29395,6 +29395,7 @@ def _lucky_spin_roll(grand_allowed):
 # Christmas plaza next to the Gotham spawn and sends op 'xmas' arg 'open' (or 'state').
 XMAS_GIFT_CONFIG = {
     'start': 1798156800,           # 2026-12-25 00:00 UTC: the plaza and the gift appear for everyone
+    'end': 1799107200,             # 2027-01-05 00:00 UTC: the plaza goes, the cafe returns, no more gifts
     'map_id': '109',               # Gotham City
     'daily': True,                 # one gift per day, resets with the shop (03:00 UTC)
     # TESTING: these character names can open the gift before 25 Dec (still once per day).
@@ -29429,6 +29430,8 @@ def _xmas_gift_next(char):
 
 
 def _xmas_gift_ready(char):
+    if int(time.time()) >= int(XMAS_GIFT_CONFIG.get('end', 0) or 0) > 0:
+        return False                # the event is over (testers too)
     if int(time.time()) < int(XMAS_GIFT_CONFIG['start']) and not _xmas_gift_tester(char):
         return False
     if not XMAS_GIFT_CONFIG.get('daily', True):
@@ -29455,7 +29458,8 @@ def handle_xmas_gift(picked_char, arg, conn, send_rpc_push, conn_id=None):
     def state_lines():
         tester = _xmas_gift_tester(picked_char)
         return ['xmas', 'op=state', f"ready={1 if _xmas_gift_ready(picked_char) else 0}",
-                f"next={_xmas_gift_next(picked_char)}", f"start={int(XMAS_GIFT_CONFIG['start'])}",
+                f"next={0 if int(time.time()) >= int(XMAS_GIFT_CONFIG.get('end', 0) or 0) > 0 else _xmas_gift_next(picked_char)}",
+                f"start={int(XMAS_GIFT_CONFIG['start'])}", f"end={int(XMAS_GIFT_CONFIG.get('end', 0) or 0)}",
                 f"test={1 if tester else 0}"]
     if arg != 'open':
         _lucky_spin_push(send_rpc_push, state_lines())
@@ -29465,7 +29469,9 @@ def handle_xmas_gift(picked_char, arg, conn, send_rpc_push, conn_id=None):
         return
     with get_character_transaction_lock(picked_char):
         if not _xmas_gift_ready(picked_char):
-            _lucky_spin_push(send_rpc_push, ['xmas', 'op=open', 'ok=0', 'msg=You already opened today\'s Christmas gift.'] + state_lines()[2:])
+            over = int(time.time()) >= int(XMAS_GIFT_CONFIG.get('end', 0) or 0) > 0
+            msg = 'msg=The Christmas event has ended.' if over else 'msg=You already opened today\'s Christmas gift.'
+            _lucky_spin_push(send_rpc_push, ['xmas', 'op=open', 'ok=0', msg] + state_lines()[2:])
             return
         item_id, amount, name = _xmas_gift_roll(picked_char)
         picked_char['xmas_gift_stamp'] = str(current_daily_stamp())
