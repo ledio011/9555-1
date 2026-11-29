@@ -25318,15 +25318,20 @@ def _wild_boss_activity_payload(char, now=None):
     for boss_id, row in WILD_BOSS_CONFIG.items():
         if str(boss_id) not in selected_stage_ids:
             continue
-        active, slot, event_start, next_start, _slot_end = _wild_boss_clock(row, now)
+        # The list row keeps the id the client shows, but its state, attempts and ranking come
+        # from the stage the player is really sent to (entry uses the shared stage). Otherwise a
+        # finished shared fight shows as open here and entry is then refused with 'finished'.
+        play_row = _wild_boss_stage_for_level(row, player_level, shared=True) or row
+        play_id = str(play_row.get('id', boss_id))
+        active, slot, event_start, next_start, _slot_end = _wild_boss_clock(play_row, now)
         activity_state = 1 if active else 0
         record = None
         if active:
-            record = _wild_boss_event(row, event_start)
+            record = _wild_boss_event(play_row, event_start)
             if record and record.get('finished'):
                 _next_active, next_slot, next_event_start, _next_start, _next_end = (
                     _wild_boss_clock(
-                        row, event_start + max(1, int(row.get('duration', 1) or 1))))
+                        play_row, event_start + max(1, int(play_row.get('duration', 1) or 1))))
                 next_start = next_event_start
                 if record.get('win'):
                     activity_state = 2
@@ -25334,9 +25339,9 @@ def _wild_boss_activity_payload(char, now=None):
                     active = False
                     slot = next_slot
                     activity_state = 0
-        counts = _wild_boss_attempts(char, boss_id)
-        remaining = max(0, int(row.get('limit', 0) or 0)
-                        - int(counts.get(str(boss_id), 0) or 0))
+        counts = _wild_boss_attempts(char, play_id)
+        remaining = max(0, int(play_row.get('limit', 0) or 0)
+                        - int(counts.get(play_id, 0) or 0))
         if active and not (record and record.get('finished')):
             if record and str(int(char.get('id', 0) or 0)) in record.get('participants', {}):
                 remaining = max(1, remaining)
@@ -25346,7 +25351,7 @@ def _wild_boss_activity_payload(char, now=None):
                 int(row.get('min_level', 1) or 1) <= player_level
                 <= int(row.get('max_level', 80) or 80)
             ) else 0), (4, int(next_start)),
-            (5, _wild_boss_activity_rank_string(boss_id, event_start, active, now)),
+            (5, _wild_boss_activity_rank_string(play_id, event_start, active, now)),
             (6, 0), (7, now), (8, int(slot))
         ])
     return encode_sproto([(0, activities)])
