@@ -29397,11 +29397,9 @@ XMAS_GIFT_CONFIG = {
     'start': 1798156800,           # 2026-12-25 00:00 UTC: the plaza and the gift appear for everyone
     'map_id': '109',               # Gotham City
     'daily': True,                 # one gift per day, resets with the shop (03:00 UTC)
-    # TESTING: these character names can open the gift before 25 Dec, and instead of the daily
-    # reset their gift comes back 'test_cooldown' seconds after opening (0 = no limit at all).
+    # TESTING: these character names can open the gift before 25 Dec (still once per day).
     # Remove the names when testing is done.
     'test_names': ['Evan_722'],
-    'test_cooldown': 120,
     # item id, amount ('lv2' = 2 x player level, so Lv.80 -> 160), chance in % (total 100)
     'rewards': [
         ('3001', 'lv2', 23.7, 'Spare Parts'),
@@ -29426,17 +29424,12 @@ def _xmas_gift_next_reset(now=None):
 
 
 def _xmas_gift_next(char):
-    """Epoch when this character's gift is available again (0 = no limit)."""
-    if _xmas_gift_tester(char):
-        cooldown = int(XMAS_GIFT_CONFIG.get('test_cooldown', 0) or 0)
-        return int(char.get('xmas_gift_time', 0) or 0) + cooldown if cooldown > 0 else 0
+    """Epoch when the gift is available again: the next daily reset (03:00 UTC, with the shop)."""
     return _xmas_gift_next_reset()
 
 
 def _xmas_gift_ready(char):
-    if _xmas_gift_tester(char):
-        return int(time.time()) >= _xmas_gift_next(char)
-    if int(time.time()) < int(XMAS_GIFT_CONFIG['start']):
+    if int(time.time()) < int(XMAS_GIFT_CONFIG['start']) and not _xmas_gift_tester(char):
         return False
     if not XMAS_GIFT_CONFIG.get('daily', True):
         return True
