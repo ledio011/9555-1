@@ -26954,6 +26954,27 @@ def _guild_battle_team_by_id(event, guild_id):
                  if int(team.get('id', 0) or 0) == int(guild_id or 0)), None)
 
 
+def _guild_chairman_id(guild):
+    """Character ID of the gang chairman (member job 0), or 0."""
+    for member_id, member in ((guild or {}).get('members') or {}).items():
+        try:
+            if int((member or {}).get('job', 4)) == 0:
+                return int(member_id)
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+def _guild_battle_with_chairman(guild, member_ids, max_players):
+    """The APK shows the chairman's own row as always selected and never lets
+    them untick it, so the chairman always counts as one of the fighters."""
+    member_ids = [int(value) for value in member_ids]
+    chairman = _guild_chairman_id(guild)
+    if chairman and chairman not in member_ids:
+        member_ids.insert(0, chairman)
+    return member_ids[:max(1, int(max_players))]
+
+
 def _guild_battle_create_event(selection_start, cfg):
     ranked = sorted(
         GUILD_STATES.values(),
@@ -26991,6 +27012,7 @@ def _guild_battle_create_event(selection_start, cfg):
                 except (TypeError, ValueError, AttributeError):
                     continue
             member_ids = [char_id for _power, char_id in sorted(candidates)[:max_players]]
+        member_ids = _guild_battle_with_chairman(guild, member_ids, max_players)
         teams.append({
             'id': guild_id,
             'name': str(guild.get('name', '')),
@@ -27132,6 +27154,23 @@ def _guild_battle_entry_for_char(char, now=None):
     except (TypeError, ValueError, AttributeError):
         return None
     team = _guild_battle_team_by_id(battle['event'], guild_id)
+    if (team and char_id not in [int(value) for value in team.get('roster', [])]
+            and char_id == _guild_chairman_id(GUILD_STATES.get(str(guild_id)))):
+        # Rosters saved before this fix left the chairman out. Put the
+        # chairman in place of a listed member who has not entered yet.
+        match_now, _ti, _pi = _guild_battle_match_for_guild(
+            battle['event'], battle['round'], guild_id, create=True)
+        entered = {int(value) for value in ((match_now or {}).get('entered') or {})}
+        roster = [int(value) for value in team.get('roster', [])]
+        max_players = max(1, int(battle['cfg'].get('max_play_num', 10) or 10))
+        if len(roster) >= max_players:
+            spare = next((value for value in reversed(roster) if value not in entered), None)
+            if spare is not None:
+                roster.remove(spare)
+        roster.insert(0, char_id)
+        with GUILD_BATTLE_STATE_LOCK:
+            team['roster'] = roster
+            _save_guild_battle_state()
     if not team or char_id not in [int(value) for value in team.get('roster', [])]:
         return None
     match, team_index, pair_index = _guild_battle_match_for_guild(
@@ -28591,8 +28630,11 @@ def handle_guild_request(conn, char, msg, body, send_rpc_push, send_rpc_response
                 except (TypeError, ValueError, AttributeError):
                     continue
             ordered_members.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+            chairman_id = _guild_chairman_id(guild)
             battle_members = [
-                _guild_member_info_bytes(guild, member_id, member)
+                _guild_member_info_bytes(
+                    guild, member_id,
+                    dict(member, battle=1) if int(member_id) == chairman_id else member)
                 for _, _, member_id, member in ordered_members
             ]
         send_rpc_push(665, encode_sproto([(0, battle_members)]))
@@ -28626,6 +28668,9 @@ def handle_guild_request(conn, char, msg, body, send_rpc_push, send_rpc_response
         max_players = max(1, int(battle_cfg.get('max_play_num', 10) or 10))
         required_count = min(len(active_members), max_players)
         selected_unique = list(dict.fromkeys(selected_ids))
+        if guild:
+            selected_unique = _guild_battle_with_chairman(
+                guild, selected_unique, required_count)
         battle_state = _guild_battle_state_at()
         roster_open = battle_state['state'] in (0, 2, 4)
         selected_team = (_guild_battle_team_by_id(
@@ -29345,10 +29390,97 @@ def _lucky_spin_roll(grand_allowed):
     return table[-1][0]
 
 
+# ===================== CHRISTMAS 2027 GIFT (Gotham City plaza) =====================
+# The client (LuckySpin.dll Xmas) opens the gift when the player walks up to the box in the
+# Christmas plaza next to the Gotham spawn and sends op 'xmas' arg 'open' (or 'state').
+XMAS_GIFT_CONFIG = {
+    'start': 1798156800,           # 2026-12-25 00:00 UTC: the plaza and the gift appear for everyone
+    'map_id': '109',               # Gotham City
+    'daily': True,                 # one gift per day, resets with the shop (03:00 UTC)
+    # TESTING: these character names may open the gift any time and without a daily limit
+    # (remove the names when testing is done)
+    'test_names': ['Evan_722'],
+    # item id, amount ('lv2' = 2 x player level, so Lv.80 -> 160), chance in % (total 100)
+    'rewards': [
+        ('3001', 'lv2', 23.7, 'Spare Parts'),
+        ('4001', 'lv2', 21.9, 'Spirit Enhancer'),
+        ('1003', 500, 11.5, 'Diamonds'),
+        ('4002', 'lv2', 20.4, 'Limit Enhancer'),
+        ('9403', 1, 19.0, 'Badge Case'),
+        ('7300', 1, 3.5, 'Weapon Pack (Class 1-8)'),
+    ],
+}
+
+
+def _xmas_gift_tester(char):
+    return str(char.get('name', '')) in [str(n) for n in XMAS_GIFT_CONFIG.get('test_names', [])]
+
+
+def _xmas_gift_next_reset(now=None):
+    """Epoch of the next daily reset (03:00 UTC, the same moment the shop resets)."""
+    now = int(time.time() if now is None else now)
+    day = (now - 3 * 3600) // 86400
+    return (day + 1) * 86400 + 3 * 3600
+
+
+def _xmas_gift_ready(char):
+    if _xmas_gift_tester(char):
+        return True
+    if int(time.time()) < int(XMAS_GIFT_CONFIG['start']):
+        return False
+    if not XMAS_GIFT_CONFIG.get('daily', True):
+        return True
+    return str(char.get('xmas_gift_stamp', '')) != str(current_daily_stamp())
+
+
+def _xmas_gift_roll(char):
+    rows = XMAS_GIFT_CONFIG['rewards']
+    r = random.uniform(0, sum(float(row[2]) for row in rows))
+    pick = rows[-1]
+    for row in rows:
+        r -= float(row[2])
+        if r <= 0:
+            pick = row
+            break
+    item_id, amount, _chance, name = pick
+    if amount == 'lv2':
+        amount = 2 * max(1, int(char.get('level', 1) or 1))
+    return str(item_id), int(amount), name
+
+
+def handle_xmas_gift(picked_char, arg, conn, send_rpc_push, conn_id=None):
+    def state_lines():
+        tester = _xmas_gift_tester(picked_char)
+        return ['xmas', 'op=state', f"ready={1 if _xmas_gift_ready(picked_char) else 0}",
+                f"next={0 if tester else _xmas_gift_next_reset()}", f"start={int(XMAS_GIFT_CONFIG['start'])}",
+                f"test={1 if tester else 0}"]
+    if arg != 'open':
+        _lucky_spin_push(send_rpc_push, state_lines())
+        return
+    if str(picked_char.get('map_id', '')) != str(XMAS_GIFT_CONFIG['map_id']):
+        _lucky_spin_push(send_rpc_push, ['xmas', 'op=open', 'ok=0', 'msg=The Christmas gift is in Gotham City.'])
+        return
+    with get_character_transaction_lock(picked_char):
+        if not _xmas_gift_ready(picked_char):
+            _lucky_spin_push(send_rpc_push, ['xmas', 'op=open', 'ok=0', 'msg=You already opened today\'s Christmas gift.'] + state_lines()[2:])
+            return
+        item_id, amount, name = _xmas_gift_roll(picked_char)
+        picked_char['xmas_gift_stamp'] = str(current_daily_stamp())
+        grant_item_rewards(picked_char, [(item_id, 0, amount)], conn, send_rpc_push, save=False)
+        save_chars(all_accounts_chars)
+        sync_currency_attrs_rpc(conn, picked_char, conn_id)
+    print(f"[XMAS GIFT] char={picked_char.get('id')} name={picked_char.get('name')} item={item_id} x{amount}")
+    _lucky_spin_push(send_rpc_push, ['xmas', 'op=open', 'ok=1', f'item={item_id}', f'count={amount}', f'name={name}']
+                     + state_lines()[2:])
+
+
 def handle_lucky_spin(picked_char, body, conn, send_rpc_push, conn_id=None):
     """TAG 900: op 'state' | 'spin' (arg 1/10) | 'buy' (arg = shop key)."""
     op = get_val_str(body, 0, '')
     arg = get_val_str(body, 1, '')
+    if picked_char and op == 'xmas':
+        handle_xmas_gift(picked_char, arg, conn, send_rpc_push, conn_id)
+        return
     if not picked_char or _lucky_spin_set(picked_char) is None:
         return
     if op == 'state':
