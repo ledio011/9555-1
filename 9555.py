@@ -17520,6 +17520,36 @@ def consume_backpack_item(picked_char, item_id, amount, send_rpc_push, container
             push_backpack_item_update(send_rpc_push, container_type, item)
     return remaining == 0
 
+COLOR_PREVIEW_CHAR_ID = 34302327
+
+def grant_color_preview_gear_once(picked_char):
+    """One-time yellow (4) and red (5) armor so the owner can see those colours."""
+    if (int(picked_char.get('id', 0) or 0) != COLOR_PREVIEW_CHAR_ID
+            or picked_char.get('_color_preview_gear_given')):
+        return
+    try:
+        prof = int(picked_char.get('prof', picked_char.get('profession', -1)))
+        best = None
+        for equip_id, cfg in EQUIP_CONFIG.items():
+            if (valid_package_reward_item(equip_id)
+                    and 1 <= int(cfg.get('position', -1)) <= 5
+                    and int(cfg.get('job', -1)) in (-1, prof)
+                    and int(ITEM_CONFIG.get(str(equip_id), {}).get('type', -1)) == 2
+                    and int(ITEM_CONFIG.get(str(equip_id), {}).get('level', 1))
+                    <= int(picked_char.get('level', 1) or 1)):
+                key = (int(cfg.get('class', 0)), int(cfg.get('position', 0)))
+                if best is None or key > best[0]:
+                    best = (key, str(equip_id))
+        if best is None:
+            return
+        for quality in (4, 5):
+            add_to_inventory(picked_char, best[1], 1, quality=quality)
+        picked_char['_color_preview_gear_given'] = True
+        save_chars(all_accounts_chars)
+        print(f"[COLOR PREVIEW] granted yellow+red {best[1]} to {picked_char.get('id')}")
+    except Exception as preview_error:
+        print(f"[COLOR PREVIEW] failed: {preview_error}")
+
 def add_to_inventory(picked_char, item_id, amount, quality=None):
     item_id = str(item_id)
     try:
@@ -24901,7 +24931,12 @@ def _wild_boss_reward_rows(selector, record, char_id, char):
                     or int(item_cfg.get('type', -1)) != 2
                     or int(item_cfg.get('level', 1)) > level):
                 continue
-            equipment_candidates[equip_id] = int(item_cfg.get('quality', 0))
+            # ItemData quality is 0 (white) for every armor row, so colour
+            # comes from the boss stage: green, blue, purple, yellow.
+            tier_rows = QUALITY_CONFIG.get(str(equip_cfg.get('quality_id', '')), [])
+            max_quality = max(0, min(4, len(tier_rows) - 1)) if tier_rows else 4
+            equipment_candidates[equip_id] = min(
+                max_quality, max(int(item_cfg.get('quality', 0)), 1 + int(stage) * 3 // 5))
         except (TypeError, ValueError):
             continue
     if not equipment_candidates:
@@ -30952,6 +30987,7 @@ def client_handler(conn, addr):
                             persist_timed_inventory_expiry(picked_char)
                         )
                         convert_legacy_backpack_items(picked_char)
+                        grant_color_preview_gear_once(picked_char)
                     if expiry_changed:
                         print(
                             f"[ITEM EXPIRY] reconciled on login "
@@ -37647,6 +37683,12 @@ def client_handler(conn, addr):
                             entered_new_event = _wild_boss_entry_commit(
                                 picked_char, str(boss_cfg.get('id', body.get(0))),
                                 wild_boss_event_start)
+                            # PvP boss maps lock the PK button (TargetPKMode=2); match the client's forced mode.
+                            boss_pk_mode = 2 if _guild_id_for_character(picked_char) else 1
+                            if picked_char.get('pk_mode') != boss_pk_mode:
+                                picked_char['pk_mode'] = boss_pk_mode
+                                sync_char_attrs_rpc(conn, picked_char)
+                                broadcast_aoi_attribute(picked_char)
                             if entered_new_event:
                                 advance_missions(picked_char, send_rpc_push, 'world_boss')
                                 record_daily_active_event(picked_char, 6, send_rpc_push)
