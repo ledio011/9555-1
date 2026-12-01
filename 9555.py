@@ -8710,10 +8710,15 @@ def retrieve_reward_list(retrieve_id, level, scale):
     """Resolve and scale one RetrieveData reward using AdaptData's exact level row."""
     cfg = RETRIEVE_CONFIG.get(str(retrieve_id), {})
     try:
+        level = max(1, min(80, int(level)))
         scale = max(0, int(scale))
     except (TypeError, ValueError):
         return []
-    rewards = daily_active_rewards_for_level(cfg.get('DropID', ''), level)
+    drop_key = str(cfg.get('DropID', '') or '')
+    reward_id = STREET_RACE_REWARD_BY_KEY_LEVEL.get(drop_key, {}).get(level)
+    if not reward_id:
+        return []
+    rewards = SHOW_REWARD_EXPLICIT_COUNT_CONFIG.get(str(reward_id), [])
     scaled = []
     for item_id, quality, amount in rewards:
         value = int(amount) * scale // 100
