@@ -29772,7 +29772,7 @@ def _lucky_spin_set(char):
 
 def _lucky_spin_has_item(char, item_id):
     item_id = str(item_id)
-    for bucket in ('fashion_inventory', 'equipped_fashion', 'inventory', 'equip_inventory'):
+    for bucket in ('fashion_inventory', 'equipped_fashion', 'inventory', 'equip_inventory', 'equipped_equip'):
         for item in char.get(bucket, []) or []:
             if isinstance(item, dict) and str(item.get('id')) == item_id:
                 return True
@@ -29791,9 +29791,7 @@ def _lucky_spin_shop_rows(char):
 
 
 def _lucky_spin_owned(char, key, item_ids):
-    st = _lucky_spin_state(char)
-    if key in st['bought']:
-        return True
+    # Ownership follows the character's current items, not past purchases.
     return all(_lucky_spin_has_item(char, i) for i in item_ids)
 
 
