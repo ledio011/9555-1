@@ -7230,123 +7230,6 @@ def pvp_hit_safe_area_allowed(attacker, target, hit_time):
             and not pvp_still_in_safe_area(target, map_id, hit_time))
 
 
-BANNED_ACCOUNTS_PATH = persistent_state_path("banned_accounts.json")
-BANNED_ACCOUNTS_LOCK = threading.RLock()
-BAN_REASON_TEXT = "Your account has been banned reason: Anormal Attack"
-PVP_CHEAT_SAFE_WINDOW_SECONDS = 5.0   # well beyond the 1.5 s exit grace
-PVP_CHEAT_STRIKE_WINDOW_SECONDS = 60.0
-PVP_CHEAT_STRIKE_LIMIT = 3
-PVP_CHEAT_STRIKES = {}
-
-
-def _load_banned_accounts():
-    try:
-        with open(BANNED_ACCOUNTS_PATH, "r", encoding="utf-8") as ban_file:
-            loaded = json.load(ban_file)
-        if isinstance(loaded, dict):
-            return loaded
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError) as ban_error:
-        print(f"[BAN] failed to load bans: {ban_error}")
-    return {}
-
-
-BANNED_ACCOUNTS = _load_banned_accounts()
-
-
-def is_account_banned(acc_id):
-    return str(acc_id) in BANNED_ACCOUNTS
-
-
-def _save_banned_accounts():
-    temp_path = BANNED_ACCOUNTS_PATH + ".tmp"
-    with BANNED_ACCOUNTS_LOCK:
-        try:
-            with open(temp_path, "w", encoding="utf-8") as ban_file:
-                json.dump(BANNED_ACCOUNTS, ban_file)
-                ban_file.flush()
-                os.fsync(ban_file.fileno())
-            os.replace(temp_path, BANNED_ACCOUNTS_PATH)
-        except OSError as ban_error:
-            print(f"[BAN] failed to save bans: {ban_error}")
-
-
-def send_ban_notice(conn):
-    return send_rpc_push_safe(conn, 529, encode_sproto([(0, BAN_REASON_TEXT), (1, True)]))
-
-
-def _close_banned_connection(conn):
-    try:
-        conn.shutdown(socket.SHUT_RDWR)
-    except Exception:
-        pass
-
-
-def ban_account(acc_id, reason, evidence=""):
-    acc_id = str(acc_id)
-    with BANNED_ACCOUNTS_LOCK:
-        if acc_id in BANNED_ACCOUNTS:
-            return
-        BANNED_ACCOUNTS[acc_id] = {"reason": reason, "time": int(time.time()), "evidence": evidence}
-    _save_banned_accounts()
-    char_ids = set()
-    for area_accounts in list(all_accounts_chars.values()):
-        if isinstance(area_accounts, dict):
-            for ch in area_accounts.get(acc_id, []) or []:
-                try:
-                    char_ids.add(int(ch.get('id', 0)))
-                except (AttributeError, TypeError, ValueError):
-                    pass
-    for char_id in char_ids:
-        conn = ALL_CONNECTIONS.get(char_id, (None, None))[0]
-        if conn is not None:
-            send_ban_notice(conn)
-            threading.Timer(1.0, _close_banned_connection, args=(conn,)).start()
-    print(f"[BAN] account={acc_id} banned reason={reason} {evidence}")
-
-
-def pvp_continuously_in_safe_area(char, map_id, hit_time):
-    """True if the player sat in a safe area for the whole cheat window, with proof from history."""
-    pos_now = char.get('pos')
-    if not pos_now or not is_in_map_safe_area(map_id, pos_now):
-        return False
-    start = hit_time - PVP_CHEAT_SAFE_WINDOW_SECONDS
-    if pvp_position_at(char, start) is None and not PVP_POSITION_HISTORY.get(int(char.get('id', 0) or 0)):
-        return False
-    start_pos = pvp_position_at(char, start)
-    if start_pos is not None and not is_in_map_safe_area(map_id, start_pos):
-        return False
-    with PVP_COMBAT_HISTORY_LOCK:
-        history = list(PVP_POSITION_HISTORY.get(int(char.get('id', 0) or 0), ()))
-    for stamp, entry_map, entry_pos in history:
-        if entry_map == map_id and stamp >= start and not is_in_map_safe_area(map_id, entry_pos):
-            return False
-    return True
-
-
-def pvp_register_cheat_strike(acc_id, attacker, target, hit_time):
-    """Count a hit the client can never send. Returns True when the account got banned."""
-    if not acc_id or acc_id == "0" or is_account_banned(acc_id):
-        return False
-    if hit_time is None:
-        hit_time = time.monotonic()
-    map_id = str(attacker.get('map_id', '') or '')
-    if not (pvp_continuously_in_safe_area(attacker, map_id, hit_time)
-            or pvp_continuously_in_safe_area(target, map_id, hit_time)):
-        return False
-    now = time.monotonic()
-    strikes = [s for s in PVP_CHEAT_STRIKES.get(acc_id, []) if now - s < PVP_CHEAT_STRIKE_WINDOW_SECONDS]
-    strikes.append(now)
-    PVP_CHEAT_STRIKES[acc_id] = strikes
-    print(f"[PvP SECURITY] cheat strike {len(strikes)}/{PVP_CHEAT_STRIKE_LIMIT} account={acc_id} map={map_id}")
-    if len(strikes) >= PVP_CHEAT_STRIKE_LIMIT:
-        ban_account(acc_id, "Anormal Attack",
-                    f"attacker={attacker.get('id')} target={target.get('id')} map={map_id}")
-        return True
-    return False
-
-
 def pvp_relive_protection_timing():
     intervals = []
     for skill_id in ('199', '299', '399'):
@@ -31048,10 +30931,6 @@ def client_handler(conn, addr):
 
             elif msg == 4: # login
                 acc_id = body.get(1, b"").decode('utf-8') if isinstance(body.get(1), bytes) else str(body.get(1))
-                if is_account_banned(acc_id):
-                    send_ban_notice(conn)
-                    time.sleep(0.5)
-                    break
                 sid = get_val_int(body, 5, 1); cur_areaId = str(get_area_id(sid))
                 # sync_common_data: serverTime(0), time_offset(2), func_info(9), pvp_scale(4), seed(12), server_level(13), start_time(14)
                 resp = encode_sproto([
@@ -31093,10 +30972,6 @@ def client_handler(conn, addr):
                 conn.sendall(struct.pack(">H", len(pf)) + pf)
 
             elif msg == 105: # character_pick
-                if is_account_banned(acc_id):
-                    send_ban_notice(conn)
-                    time.sleep(0.5)
-                    break
                 char_id = get_val_int(body, 0)
                 picked_char = next((c for c in get_account_chars(all_accounts_chars, cur_areaId, acc_id) if c['id'] == char_id), None)
                 char_id = picked_char.get('id', 0)
@@ -35269,8 +35144,6 @@ def client_handler(conn, addr):
                                                    picked_char, target_char, check_safe_area=False)
                                                else 'safe_area')
                                 print(f"[PvP SECURITY] rejected illegal player hit attacker={picked_char.get('id')} target={target_id} map={picked_char.get('map_id')} reason={_pvp_reason}")
-                                if _pvp_reason == 'safe_area':
-                                    pvp_register_cheat_strike(acc_id, picked_char, target_char, pvp_hit_time)
                                 continue
                             if int(target_char.get('hp', 0)) <= 0:
                                 print(f"[PvP] ignored hit on downed player target={target_id}")
