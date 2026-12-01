@@ -32554,7 +32554,7 @@ def client_handler(conn, addr):
                                 target['state'] = 1
                                 if str(picked_char.get('equipped_mount_id', '')) == mount_id:
                                     picked_char['equipped_mount_id'] = ''
-                            save_chars(all_accounts_chars)
+                            schedule_character_db_save(urgent=True)
                             stats_after = get_character_stats(
                                 picked_char, backpack_state_ready=True)
                             send_rpc_push(631, encode_sproto([
