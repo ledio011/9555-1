@@ -611,9 +611,15 @@ EQUIP_CONFIG = {} # equipId -> {name, lv, class, job, position, base_stat, base_
 EQUIP_DROP_CONFIG = {} # EquipDrop ID -> weighted random equipment attribute definitions
 WEAPON_DROP_CONFIG = {} # WeaponDrop ID -> weighted random weapon skill definitions
 GOTHAM_BOSS_WEAPON_CLASS_WEIGHTS = {
-    1: {1: 26, 2: 25, 3: 24, 4: 11, 5: 7, 6: 4, 7: 2, 8: 1},
-    3: {1: 30, 2: 28, 3: 25, 4: 8, 5: 5, 6: 2.5, 7: 1, 8: 0.5},
-    7: {1: 34, 2: 31, 3: 25, 4: 6, 5: 2.5, 6: 1, 7: 0.4, 8: 0.1},
+    1: {3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1},
+    3: {2: 1, 3: 1, 4: 1, 5: 1, 6: 1},
+    7: {1: 1, 2: 1, 3: 1, 4: 1, 5: 1},
+}
+# Weapon colours per rank tier: 3 purple, 2 blue, 1 green, 0 white.
+GOTHAM_BOSS_WEAPON_QUALITY_POOLS = {
+    1: (3, 2, 1, 0),
+    3: (2, 1, 0),
+    7: (1, 0),
 }
 BIG_SALE_WEAPON_IDS = frozenset(("10407", "20407", "30407"))
 GOTHAM_BOSS_EXCLUDED_WEAPON_IDS = BIG_SALE_WEAPON_IDS
@@ -11718,10 +11724,10 @@ def advance_mission_drop_for_npc_kill(send_rpc_push, picked_char, npcid):
 def gotham_boss_reward_plan(rank):
     """Return the rank-scaled enhancer and weapon counts for The Pain."""
     if rank <= 2:
-        return 2, 3
+        return 5, 3
     if rank <= 6:
-        return 1, 2
-    return 0, 1
+        return 3, 2
+    return 1, 1
 
 
 def gotham_boss_weapon_rewards(count, rank):
@@ -11770,7 +11776,9 @@ def gotham_boss_weapon_rewards(count, rank):
     rewards = []
     for _ in range(count):
         equip_class = random.choices(available_classes, weights=weights, k=1)[0]
-        rewards.append(random.choice(candidates_by_class[equip_class]))
+        equip_id, _base_quality, amount = random.choice(candidates_by_class[equip_class])
+        rewards.append((equip_id, random.choice(
+            GOTHAM_BOSS_WEAPON_QUALITY_POOLS[rank_tier]), amount))
     return rewards
 
 
@@ -17519,36 +17527,6 @@ def consume_backpack_item(picked_char, item_id, amount, send_rpc_push, container
         else:
             push_backpack_item_update(send_rpc_push, container_type, item)
     return remaining == 0
-
-COLOR_PREVIEW_CHAR_ID = 34302327
-
-def grant_color_preview_gear_once(picked_char):
-    """One-time yellow (4) and red (5) armor so the owner can see those colours."""
-    if (int(picked_char.get('id', 0) or 0) != COLOR_PREVIEW_CHAR_ID
-            or picked_char.get('_color_preview_gear_given')):
-        return
-    try:
-        prof = int(picked_char.get('prof', picked_char.get('profession', -1)))
-        best = None
-        for equip_id, cfg in EQUIP_CONFIG.items():
-            if (valid_package_reward_item(equip_id)
-                    and 1 <= int(cfg.get('position', -1)) <= 5
-                    and int(cfg.get('job', -1)) in (-1, prof)
-                    and int(ITEM_CONFIG.get(str(equip_id), {}).get('type', -1)) == 2
-                    and int(ITEM_CONFIG.get(str(equip_id), {}).get('level', 1))
-                    <= int(picked_char.get('level', 1) or 1)):
-                key = (int(cfg.get('class', 0)), int(cfg.get('position', 0)))
-                if best is None or key > best[0]:
-                    best = (key, str(equip_id))
-        if best is None:
-            return
-        for quality in (4, 5):
-            add_to_inventory(picked_char, best[1], 1, quality=quality)
-        picked_char['_color_preview_gear_given'] = True
-        save_chars(all_accounts_chars)
-        print(f"[COLOR PREVIEW] granted yellow+red {best[1]} to {picked_char.get('id')}")
-    except Exception as preview_error:
-        print(f"[COLOR PREVIEW] failed: {preview_error}")
 
 def add_to_inventory(picked_char, item_id, amount, quality=None):
     item_id = str(item_id)
@@ -24931,12 +24909,7 @@ def _wild_boss_reward_rows(selector, record, char_id, char):
                     or int(item_cfg.get('type', -1)) != 2
                     or int(item_cfg.get('level', 1)) > level):
                 continue
-            # ItemData quality is 0 (white) for every armor row, so colour
-            # comes from the boss stage: green, blue, purple, yellow.
-            tier_rows = QUALITY_CONFIG.get(str(equip_cfg.get('quality_id', '')), [])
-            max_quality = max(0, min(4, len(tier_rows) - 1)) if tier_rows else 4
-            equipment_candidates[equip_id] = min(
-                max_quality, max(int(item_cfg.get('quality', 0)), 1 + int(stage) * 3 // 5))
+            equipment_candidates[equip_id] = 0
         except (TypeError, ValueError):
             continue
     if not equipment_candidates:
@@ -24953,12 +24926,29 @@ def _wild_boss_reward_rows(selector, record, char_id, char):
         ]
     except (TypeError, ValueError):
         cached_equipment = []
+    # ItemData quality is 0 for every armor row, so the colour is rolled by
+    # the player's damage rank: 1-7 purple/blue/green, 8-20 blue/green/white,
+    # 21+ (or unranked) green/white. Same on every stage.
+    rank = 0
+    try:
+        for index, entry in enumerate(_wild_boss_rank_rows(record), 1):
+            if int(entry.get('id', 0) or 0) == int(char_id):
+                rank = index
+                break
+    except Exception:
+        rank = 0
+    if 1 <= rank <= 7:
+        quality_pool = (3, 2, 1, 0)
+    elif 8 <= rank <= 20:
+        quality_pool = (2, 1, 0)
+    else:
+        quality_pool = (1, 0)
     if (len(cached_equipment) != armor_count
             or any(item_id not in equipment_candidates
-                   or equipment_candidates[item_id] != quality
+                   or quality not in quality_pool
                    for item_id, quality in cached_equipment)):
         cached_equipment = [
-            (item_id, equipment_candidates[item_id])
+            (item_id, random.choice(quality_pool))
             for item_id in (random.choice(tuple(equipment_candidates))
                             for _ in range(armor_count))
         ]
@@ -30987,7 +30977,6 @@ def client_handler(conn, addr):
                             persist_timed_inventory_expiry(picked_char)
                         )
                         convert_legacy_backpack_items(picked_char)
-                        grant_color_preview_gear_once(picked_char)
                     if expiry_changed:
                         print(
                             f"[ITEM EXPIRY] reconciled on login "
