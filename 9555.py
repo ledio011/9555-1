@@ -8341,6 +8341,32 @@ def level_package_reward_list(package_id):
             rewards.append((item_id, quality, amount))
     return rewards
 
+def daily_active_upgrades_maxed(char, active_type):
+    """True when nothing is left to upgrade for DailyActive type 8 (equipment) or 10 (skills)."""
+    try:
+        if active_type == 8:
+            tables = [rows for rows in EQUIPMENT_UPGRADE_CONFIG.values() if rows]
+            if not tables:
+                return False
+            cap = max(max(rows) for rows in tables)
+            levels = equipment_enhance_levels(char)
+            return all(levels.get(slot, 0) >= cap for slot in range(6))
+        if active_type == 10:
+            if not SKILL_UPGRADE_DATA:
+                return False
+            cap = max(SKILL_UPGRADE_DATA)
+            checked = 0
+            for skill_id, level in (char.get('skill_levels') or {}).items():
+                if int(SKILL_CONFIG.get(str(skill_id), {}).get('is_upgrade', 0)) != 1:
+                    continue
+                checked += 1
+                if int(level) < cap:
+                    return False
+            return checked > 0
+    except (TypeError, ValueError):
+        return False
+    return False
+
 def ensure_daily_active_state(char):
     """Return per-character daily activity counters, rolling them at the client reset."""
     state = char.get('daily_active_state')
@@ -8353,6 +8379,21 @@ def ensure_daily_active_state(char):
     claimed = state.get('claimed_rewards')
     if not isinstance(claimed, list):
         state['claimed_rewards'] = []
+    # Fully maxed characters can never trigger these upgrade tasks, so complete them.
+    maxed = {}
+    for active_id, cfg in DAILY_ACTIVE_CONFIG.items():
+        try:
+            active_type = int(cfg.get('Type', -1))
+            target = max(0, int(cfg.get('Count', 0)))
+            if (active_type not in (8, 10) or target <= 0
+                    or int(state['counts'].get(active_id, 0)) >= target):
+                continue
+            if active_type not in maxed:
+                maxed[active_type] = daily_active_upgrades_maxed(char, active_type)
+            if maxed[active_type]:
+                state['counts'][active_id] = target
+        except (TypeError, ValueError):
+            continue
     return state
 
 def daily_active_snapshot(char):
@@ -8562,7 +8603,7 @@ def record_daily_active_event(char, activity_type, send_rpc_push):
                 changed = True
         if changed:
             record_retrieve_participation(char, '7', persist=False)
-            save_chars(all_accounts_chars)
+            schedule_character_db_save(urgent=True)
             payload = daily_active_snapshot(char)
     if changed and send_rpc_push and payload is not None:
         send_rpc_push(649, payload)
@@ -9870,10 +9911,10 @@ def tower_finish_run(char, run_id, won, conn=None, send_rpc_push=None):
         push = send_rpc_push
         if push is None and active_conn:
             push = lambda tag, data: send_rpc_push_safe(active_conn, tag, data)
+        if won:
+            record_daily_active_event(char, 5, push)
         clear_tower_npcs(char, active_conn, push)
         save_chars(all_accounts_chars)
-
-        result = tower_run_result_payload(run, run["pending_result"])
         if push:
             if push(552, result) is not False:
                 run["pending_result"] = None
@@ -20308,6 +20349,7 @@ def start_cash_stage_run(conn, char, copy_id, cfg, use_time_item, send_rpc_push)
         sync_all_backpacks(char, send_rpc_push)
     send_rpc_push(555, sync_copy_scenes(char))
     advance_missions(char, send_rpc_push, 'dungeon', target_id='106')
+    record_daily_active_event(char, 2, send_rpc_push)
     start_map_transition(conn, char, map_id, send_rpc_push)
     print(f"[CASH STAGE] entered id={copy_id} map={map_id} "
           f"remaining={cash_stage_attempts_remaining(char)} ticket={ticket_used}")
@@ -30078,6 +30120,7 @@ def client_handler(conn, addr):
         if not result:
             return False
         advance_missions(picked_char, send_rpc_push, 'rank_pvp', target_id='110')
+        record_daily_active_event(picked_char, 7, send_rpc_push)
         timeout_timer = picked_char.pop("_rank_pvp_timer", None)
         if timeout_timer is not None:
             timeout_timer.cancel()
@@ -32088,6 +32131,7 @@ def client_handler(conn, addr):
                                 str(m_entry.get('activity_id')), {})
                             activity_type = int(activity_cfg.get('type', 0) or 0)
                             if activity_type == 1:
+                                record_daily_active_event(picked_char, 14, send_rpc_push)
                                 mission_event_advanced = advance_missions(
                                     picked_char, send_rpc_push, 'accept_escort')
                             elif activity_type == 2:
@@ -32431,6 +32475,7 @@ def client_handler(conn, addr):
                         )
                         if upgraded:
                             skill_missions = complete_skill_upgrade_missions(picked_char)
+                            record_daily_active_event(picked_char, 10, send_rpc_push)
                             if save_chars(all_accounts_chars):
                                 smap = build_skills_map(
                                     picked_char['prof'], picked_char['level'],
@@ -32895,6 +32940,7 @@ def client_handler(conn, addr):
                                         }
                                         item['level'] = target_level
                                         equipment_missions = complete_equipment_upgrade_missions(picked_char)
+                                        record_daily_active_event(picked_char, 8, send_rpc_push)
                                         saved = save_chars(all_accounts_chars)
                                         if not saved and equipment_missions:
                                             for mid in equipment_missions:
@@ -33015,6 +33061,8 @@ def client_handler(conn, addr):
                                     }
                                     response_level = current_level
                                     response_allstar = sum(levels.values())
+                                    # Type 9 counts every star attempt, success or failure.
+                                    record_daily_active_event(picked_char, 9, send_rpc_push)
                                     saved = save_chars(all_accounts_chars)
                                     sync_char_attrs_rpc(conn, picked_char)
                                     send_combat_power_gain_tip(
@@ -36614,6 +36662,7 @@ def client_handler(conn, addr):
                                 # Mission 1019 uses Target=105 in MissionData;
                                 # report that entry discriminator, not the map ID.
                                 advance_missions(picked_char, send_rpc_push, 'dungeon', target_id='105')
+                                record_daily_active_event(picked_char, 1, send_rpc_push)
                                 start_map_transition(conn, picked_char, single_entry_map, send_rpc_push)
                                 print(f"[EXP STAGE] entered id={copy_id} map={single_entry_map} remaining={max(0, remaining - 1)} extra_item={extra_item_used}")
                             else:
@@ -36707,6 +36756,7 @@ def client_handler(conn, addr):
                                 picked_char.pop('street_race_started', None)
                                 picked_char.pop('_street_race_return_reconnect', None)
                                 save_chars(all_accounts_chars)
+                                record_daily_active_event(picked_char, 3, send_rpc_push)
                                 start_map_transition(conn, picked_char, cfg['map_id'], send_rpc_push)
                                 send_rpc_push(555, sync_copy_scenes(picked_char))
                                 print(f"[STREET RACE] entered id={copy_id} base_plays={max(0, remaining - 1)}/{cfg['max_plays']} repeat={can_repeat} extra_item={extra_item_used}")
@@ -37341,6 +37391,7 @@ def client_handler(conn, addr):
                                     boss_record['attempts'] = max(1, int(boss_record.get('attempts', 0) or 0))
                                     boss_record.setdefault('participants', {})[str(picked_char.get('id', 0))] = True
                                     _save_guild_states()
+                                    record_daily_active_event(picked_char, 19, send_rpc_push)
                                 else:
                                     valid_guild_boss = False
                     elif _guild_boss_map_id(mid):
@@ -37465,6 +37516,7 @@ def client_handler(conn, addr):
                                 wild_boss_event_start)
                             if entered_new_event:
                                 advance_missions(picked_char, send_rpc_push, 'world_boss')
+                                record_daily_active_event(picked_char, 6, send_rpc_push)
                             send_rpc_push(605, _wild_boss_activity_payload(picked_char))
                     if msg == 201 and not valid_world_boss:
                         _wild_boss_entry_release(
@@ -41091,6 +41143,8 @@ def start_team_exp_run(team, copy_id):
             advance_missions(
                 char, lambda tag, data, who=member_id: send_push_to_char(who, tag, data),
                 'dungeon', target_id='105')
+            record_daily_active_event(
+                char, 1, lambda tag, data, who=member_id: send_push_to_char(who, tag, data))
 
     team['active_run'] = state
     team['pending_run'] = None
@@ -41187,6 +41241,8 @@ def start_team_equipment_run(team, copy_id):
         state['player_auth_move_at'][cid] = time.monotonic()
         sync_char_attrs_rpc(member_conn, member)
         send_push_to_char(cid, 555, sync_copy_scenes(member))
+        record_daily_active_event(
+            member, 0, lambda tag, data, who=cid: send_push_to_char(who, tag, data))
 
     team['active_run'] = state
     team['pending_run'] = None
@@ -41291,6 +41347,7 @@ def start_solo_equipment_run(conn, char, copy_id, use_time_item, send_rpc_push):
     char.pop('equipment_team_id', None)
     char['equipment_stage_state'] = state
     char['hp'] = get_character_stats(char)['hp_max']
+    record_daily_active_event(char, 0, send_rpc_push)
     state['player_auth_pos'][char_id] = list(
         char.get('pos') or default_map_spawn_position(char.get('map_id')))
     state['player_auth_move_at'][char_id] = time.monotonic()
