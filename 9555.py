@@ -39801,8 +39801,15 @@ def client_handler(conn, addr):
                                 cooldown_key = (int(picked_char.get('id', 0)), mid)
                                 last_event = SURVEY_PROGRESS_TIMES.get(cooldown_key, 0.0)
                                 survey_interval = int(survey.get('survey_time', 1000)) / 1000.0
+                                jitter_tolerant_survey = (
+                                    side_survey
+                                    or int(m_cfg.get('class', 0) or 0) == 8
+                                    or mid in ('56', '71', '82', '97')
+                                )
                                 cooldown = max(
-                                    0.8, survey_interval - (0.25 if mid in ('82', '97') else 0.0))
+                                    0.8,
+                                    survey_interval - (0.25 if jitter_tolerant_survey else 0.0),
+                                )
                                 # This four-tick client survey can arrive in a
                                 # burst after a slow synchronous save. The
                                 # request carries no client timestamp.
