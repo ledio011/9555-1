@@ -396,6 +396,7 @@ def next_mail_id():
 
 # Load Mission Data
 missions_data = {}
+TIME_LIMIT_LINES = {}
 rewards_data = {}
 LEVEL_DATA = {}
 MONSTER_DATA = {} # mapId -> list of monster spawns
@@ -718,6 +719,7 @@ try:
                         'min_level': int(parts[23]) if parts[23].isdigit() else 1,
                         'auto_accept_level': int(parts[35]) if len(parts) > 35 and parts[35].isdigit() else 0,
                         'repeat': int(parts[38]) if len(parts) > 38 and parts[38].isdigit() else 0,
+                        'time_limit_id': parts[37] if len(parts) > 37 else '',
                         'reward_ids': [parts[25] if len(parts)>25 else "", parts[27] if len(parts)>27 else "", parts[29] if len(parts)>29 else ""]
                     }
         debug_log(f"[MISSION DATA LOADED] count={len(missions_data)}")
@@ -767,6 +769,23 @@ try:
                     _mv['require_num'] = 1
             debug_log(f"[MISSION JSON MERGED] count={len(missions_data)}")
             break
+
+    tl_path = os.path.join(text_asset_root, "TimeLimitMissionData")
+    if os.path.exists(tl_path):
+        with open(tl_path, "r", encoding='utf-8') as f:
+            for line in f:
+                p = line.strip().split(",")
+                if len(p) > 17 and p[0] == "*" and p[1].isdigit():
+                    def _i(v):
+                        return int(v) if v.isdigit() else 0
+                    TIME_LIMIT_LINES[p[1]] = {
+                        'missions': [x for x in p[5].split("#") if x],
+                        'limit_time': _i(p[6]),
+                        'limit_num': max(1, _i(p[7])),
+                        'rewards': [p[8], p[11], p[14]],
+                        'star_time': [_i(p[10]), _i(p[13]), _i(p[16])],
+                    }
+        debug_log(f"[TIME LIMIT LINES LOADED] count={len(TIME_LIMIT_LINES)}")
 
     # Mission 87's JSON fallback omits its map; the client MissionData row
     # configures its acceptance, target, and submission on map 108.
@@ -22219,6 +22238,13 @@ def give_mission_rewards(picked_char, mid):
                 'item_amounts': [amount for _item_id, _quality, amount in reward_items],
                 'item_qualities': [quality for _item_id, quality, _amount in reward_items],
             }
+        elif int(m.get('class', 0) or 0) == 8:
+            _tl_id, tl_cfg = time_limit_line_cfg(mid)
+            if not tl_cfg or str(mid) != tl_cfg['missions'][-1]:
+                return 0, 0, [], [], False, []
+            reward = rewards_data.get(tl_cfg['rewards'][time_limit_stars(picked_char, tl_cfg) - 1])
+            if not reward:
+                return 0, 0, [], [], False, []
         else:
             if not m.get('reward_ids'):
                 return 0, 0, [], [], False, []
@@ -22331,6 +22357,66 @@ def validate_mission_npc_contact(picked_char, mission_id, role):
     return near_npc, 'accepted' if near_npc else 'too_far'
 
 
+def time_limit_line_cfg(mid):
+    m = missions_data.get(str(mid), {})
+    if int(m.get('class', 0) or 0) != 8:
+        return None, None
+    tl_id = str(m.get('time_limit_id', '') or '')
+    return tl_id, TIME_LIMIT_LINES.get(tl_id)
+
+def time_limit_expired(picked_char, now=None):
+    state = picked_char.get('time_limit_line')
+    if not isinstance(state, dict):
+        return False
+    cfg = TIME_LIMIT_LINES.get(str(state.get('line', '')))
+    if not cfg:
+        return True
+    now = int(now if now is not None else time.time())
+    return now - int(state.get('start', 0) or 0) > cfg['limit_time']
+
+def clear_time_limit_line(picked_char):
+    picked_char.pop('time_limit_line', None)
+    for amid in [k for k in picked_char.get('active_missions', {})
+                 if int(missions_data.get(str(k), {}).get('class', 0) or 0) == 8]:
+        del picked_char['active_missions'][amid]
+
+def time_limit_daily_counts(picked_char):
+    today = time.strftime('%Y-%m-%d')
+    rec = picked_char.get('time_limit_done')
+    if not isinstance(rec, dict) or rec.get('day') != today:
+        rec = {'day': today, 'counts': {}}
+        picked_char['time_limit_done'] = rec
+    return rec['counts']
+
+def accept_time_limit_mission(picked_char, mid):
+    """Validates a class-8 step; returns the line start time or None."""
+    tl_id, cfg = time_limit_line_cfg(mid)
+    if not cfg or str(mid) not in cfg['missions']:
+        return None
+    now = int(time.time())
+    state = picked_char.get('time_limit_line')
+    if isinstance(state, dict) and time_limit_expired(picked_char, now):
+        clear_time_limit_line(picked_char)
+        state = None
+    idx = cfg['missions'].index(str(mid))
+    if idx == 0:
+        if state or time_limit_daily_counts(picked_char).get(tl_id, 0) >= cfg['limit_num']:
+            return None
+        picked_char['time_limit_line'] = {'line': tl_id, 'start': now, 'done': []}
+        return now
+    if (not isinstance(state, dict) or str(state.get('line')) != tl_id
+            or cfg['missions'][idx - 1] not in state.get('done', [])):
+        return None
+    return int(state['start'])
+
+def time_limit_stars(picked_char, cfg):
+    state = picked_char.get('time_limit_line') or {}
+    rest = cfg['limit_time'] - (int(time.time()) - int(state.get('start', 0) or 0))
+    for star in (3, 2, 1):
+        if rest >= cfg['star_time'][star - 1]:
+            return star
+    return 1
+
 def accept_mission_logic(picked_char, mid, online_id=None, conn=None):
     if mid not in missions_data:
         print(f"[accept_mission_logic] FAILED: {mid} not in missions_data")
@@ -22385,7 +22471,7 @@ def accept_mission_logic(picked_char, mid, online_id=None, conn=None):
         print(f"[accept_mission_logic] FAILED: level too low {picked_char.get('level')} < {m.get('min_level')}")
         return False
 
-    if pre_id:
+    if pre_id and int(m.get('class', 0) or 0) != 8:
         if m.get('class') == 1:
             if str(picked_char.get('last_main_mission_id', "")) != str(pre_id):
                 print(f"[accept_mission_logic] FAILED: last_main {picked_char.get('last_main_mission_id')} != pre_id {pre_id}")
@@ -22404,6 +22490,7 @@ def accept_mission_logic(picked_char, mid, online_id=None, conn=None):
     try:
         imid = int(mid)
         if (imid in picked_char.get('completed_side_missions', [])
+                and int(m.get('class', 0) or 0) != 8
                 and not (is_scuffle_mission and m.get('repeat'))):
             print(f"[accept_mission_logic] FAILED: {mid} already in completed_side")
             return False
@@ -22430,11 +22517,17 @@ def accept_mission_logic(picked_char, mid, online_id=None, conn=None):
             return False
 
     parm = [0]*8
+    line_start = None
+    if int(m.get('class', 0) or 0) == 8:
+        line_start = accept_time_limit_mission(picked_char, mid)
+        if line_start is None:
+            print(f"[accept_mission_logic] FAILED: time-limit line rules mission={mid}")
+            return False
     if is_scuffle_mission:
         parm[1] = int(online_id)
         copy_state = ensure_daily_copy_state(picked_char)
         copy_state.setdefault('scuffle_online_missions', {})[copy_id] = online_id
-    parm[7] = int(time.time())
+    parm[7] = line_start if line_start is not None else int(time.time())
     initial_state = 2 if m.get('logic_type') == 2 else 1
     picked_char['active_missions'][mid] = {
         'state': initial_state, 'parm': parm, 'accept_time': int(time.time())
@@ -22564,6 +22657,8 @@ def advance_missions(picked_char, send_rpc_push, event, target_id=None, die_type
             event_map = str(map_id or picked_char.get('map_id', '') or '').strip()
             if mission_map:
                 matched = matched and event_map == mission_map
+        elif logic_type == 18 and event == 'car':
+            matched = die_type == 1
         elif logic_type == 19 and event == 'car':
             # The client sends type 2 for a normal car robbery without an
             # NPC/car id, so its event type is the authoritative discriminator.
@@ -22875,8 +22970,9 @@ def validate_car_mission_report(picked_char, die_type):
     """Check city car mission events against active objectives and locations."""
     if not picked_char or str(picked_char.get('map_id')) != '11':
         return False
-    if die_type == 2:
-        if not any(missions_data.get(mid, {}).get('logic_type') == 19
+    if die_type in (1, 2):
+        wanted = 18 if die_type == 1 else 19
+        if not any(missions_data.get(mid, {}).get('logic_type') == wanted
                    and entry.get('state') == 1
                    for mid, entry in picked_char.get('active_missions', {}).items()):
             return False
@@ -32355,6 +32451,10 @@ def client_handler(conn, addr):
                     completion_snapshot = None
                     daily_mid_to_push = None
                     with get_character_transaction_lock(picked_char):
+                        if (int(missions_data.get(mid, {}).get('class', 0) or 0) == 8
+                                and time_limit_expired(picked_char)):
+                            clear_time_limit_line(picked_char)
+                            print(f"[TIME LIMIT] line expired; mission={mid} cleared")
                         m_entry = picked_char.get('active_missions', {}).get(mid)
                         try:
                             mission_state = int(m_entry.get('state', 0))
@@ -32448,6 +32548,16 @@ def client_handler(conn, addr):
                                             f"auto-chain activated 1014 from mission={mid} "
                                             f"daily_task={daily_mid_to_push}",
                                         )
+                            elif int(m_cfg.get('class', 0) or 0) == 8:
+                                _tl_id, tl_cfg = time_limit_line_cfg(mid)
+                                line_state = picked_char.get('time_limit_line')
+                                if tl_cfg and isinstance(line_state, dict):
+                                    if str(mid) == tl_cfg['missions'][-1]:
+                                        counts = time_limit_daily_counts(picked_char)
+                                        counts[_tl_id] = counts.get(_tl_id, 0) + 1
+                                        picked_char.pop('time_limit_line', None)
+                                    else:
+                                        line_state.setdefault('done', []).append(str(mid))
                             elif not (int(m_cfg.get('class', 0) or 0) == 7
                                       and m_cfg.get('repeat')):
                                 try:
@@ -32572,6 +32682,8 @@ def client_handler(conn, addr):
                     abandoned_activity = ESCORT_ACTIVITY_CONFIG.get(
                         str(abandoned_entry.get('activity_id', '')), {})
                     del picked_char['active_missions'][mid]
+                    if int(m_cfg.get('class', 0) or 0) == 8:
+                        clear_time_limit_line(picked_char)
                     if int(abandoned_activity.get('type', 0) or 0) == 1:
                         remove_gotham_escort_npc(picked_char, conn)
                     save_chars(all_accounts_chars)
@@ -36166,7 +36278,7 @@ def client_handler(conn, addr):
                                         and cash_owner_valid
                                         and warehouse_owner_valid
                                         and int(NPC_HP_MAP.get(inst_id, 1)) <= 0)
-                elif picked_char and die_type in (2, 6):
+                elif picked_char and msg == 307 and die_type in (1, 2, 6):
                     # Car robbery packets carry no vehicle ID. Match the
                     # active objective; targeted-car missions also require
                     # the player to be at the configured vehicle spawn.
@@ -36196,6 +36308,14 @@ def client_handler(conn, addr):
                     if picked_char and msg == 127 and inst_id and npcid:
                         resync_live_npc_instance(conn, picked_char, inst_id, npcid)
                     print(f"[NPC DEATH SECURITY] rejected client report msg={msg} inst_id={inst_id} npc={npcid} map={cur_map} type={die_type}")
+                    if session is not None:
+                        ph = encode_sproto([(1, session)]); pf = sproto_pack(ph + encode_sproto([]))
+                        conn.sendall(struct.pack(">H", len(pf)) + pf)
+                    continue
+
+                if picked_char and msg == 307 and die_type == 1:
+                    advance_missions(picked_char, send_rpc_push, 'car', die_type=die_type)
+                    save_chars(all_accounts_chars)
                     if session is not None:
                         ph = encode_sproto([(1, session)]); pf = sproto_pack(ph + encode_sproto([]))
                         conn.sendall(struct.pack(">H", len(pf)) + pf)
