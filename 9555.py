@@ -7163,6 +7163,32 @@ def pvp_position_at(char, hit_time):
     return list(char.get('pos', [])) if map_id and char.get('pos') else None
 
 
+PVP_SAFE_AREA_EXIT_GRACE_SECONDS = 1.5
+
+
+def pvp_still_in_safe_area(char, map_id, hit_time):
+    """True only if the player was in the safe area at the hit and for the grace window before it
+    and still is. The server learns positions late, so a player who just stepped out would
+    otherwise be treated as still inside while the attacker's client already allowed the hit."""
+    position = pvp_position_at(char, hit_time)
+    if position is None or not is_in_map_safe_area(map_id, position):
+        return False
+    try:
+        char_id = int(char.get('id', 0) or 0)
+    except (AttributeError, TypeError, ValueError):
+        return True
+    with PVP_COMBAT_HISTORY_LOCK:
+        history = list(PVP_POSITION_HISTORY.get(char_id, ()))
+    window_start = hit_time - PVP_SAFE_AREA_EXIT_GRACE_SECONDS
+    for stamp, entry_map, entry_pos in history:
+        if entry_map == map_id and stamp >= window_start and not is_in_map_safe_area(map_id, entry_pos):
+            return False
+    current = char.get('pos')
+    if current and not is_in_map_safe_area(map_id, current):
+        return False
+    return True
+
+
 def pvp_hit_safe_area_allowed(attacker, target, hit_time):
     if hit_time is None:
         hit_time = time.monotonic()
@@ -7170,8 +7196,8 @@ def pvp_hit_safe_area_allowed(attacker, target, hit_time):
     attacker_pos = pvp_position_at(attacker, hit_time)
     target_pos = pvp_position_at(target, hit_time)
     return (attacker_pos is not None and target_pos is not None
-            and not is_in_map_safe_area(map_id, attacker_pos)
-            and not is_in_map_safe_area(map_id, target_pos))
+            and not pvp_still_in_safe_area(attacker, map_id, hit_time)
+            and not pvp_still_in_safe_area(target, map_id, hit_time))
 
 
 def pvp_relive_protection_timing():
