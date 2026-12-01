@@ -23054,7 +23054,8 @@ def claim_mail_reward_entries(picked_char, mail_entries, all_chars, conn, send_r
         advance_missions(picked_char, None, 'level')
 
     _claim_t0 = time.time()
-    _claim_saved = save_chars(all_chars)
+    schedule_character_db_save(urgent=True)
+    _claim_saved = True
     print(f"[MAIL CLAIM] char={picked_char.get('id')} mails={[m.get('mailId') for m in mail_entries]} "
           f"rewards={len(rewards)} save_ok={bool(_claim_saved)} save_ms={(time.time() - _claim_t0) * 1000:.0f}")
     if not _claim_saved:
@@ -30847,7 +30848,7 @@ def client_handler(conn, addr):
                         if accept_mission_logic(picked_char, "1001"):
                             print(f"[MISSION ACCEPT] mission_id=1001 (Starting mission)")
 
-                    save_chars(all_accounts_chars)
+                    schedule_character_db_save(urgent=True)
 
                     # Resolve weekly status before building the feature map so
                     # stale completion flags cannot hide the seven-day entry.
@@ -38487,7 +38488,7 @@ def client_handler(conn, addr):
                     if is_current_character_connection(conn, picked_char):
                         with get_character_transaction_lock(picked_char):
                             retrieve_payload = retrieve_info_payload(picked_char)
-                            save_chars(all_accounts_chars)
+                            schedule_character_db_save()
                         send_rpc_response(session)
                         send_rpc_push(658, retrieve_payload)
 
@@ -39683,7 +39684,7 @@ def client_handler(conn, addr):
                         saved_map = '11'
                         saved_pos = None
                     start_map_transition(conn, picked_char, saved_map, send_rpc_push, override_pos=saved_pos)
-                    save_chars(all_accounts_chars)
+                    schedule_character_db_save(urgent=True)
                 if session is not None:
                     ph = encode_sproto([(1, session)]); pf = sproto_pack(ph + encode_sproto([]))
                     conn.sendall(struct.pack(">H", len(pf)) + pf)
