@@ -34837,7 +34837,12 @@ def client_handler(conn, addr):
                                     or not pvp_hit_safe_area_allowed(
                                         picked_char, target_char, pvp_hit_time
                                     )):
-                                print(f"[PvP SECURITY] rejected illegal player hit attacker={picked_char.get('id')} target={target_id} map={picked_char.get('map_id')}")
+                                _pvp_reason = ('stale_conn' if not is_current_character_connection(conn, picked_char)
+                                               else 'no_target_conn' if target_conn is None
+                                               else 'cannot_attack' if not can_player_attack_player(
+                                                   picked_char, target_char, check_safe_area=False)
+                                               else 'safe_area')
+                                print(f"[PvP SECURITY] rejected illegal player hit attacker={picked_char.get('id')} target={target_id} map={picked_char.get('map_id')} reason={_pvp_reason}")
                                 continue
                             if int(target_char.get('hp', 0)) <= 0:
                                 print(f"[PvP] ignored hit on downed player target={target_id}")
