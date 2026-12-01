@@ -4854,6 +4854,10 @@ def build_skills_map(prof, char_level, skill_levels=None, equipped_items=None,
                 and sid not in ALL_WEAPON_SKILL_IDS
                 and sid not in ALL_EQUIPMENT_BASE_SKILL_IDS):
             skill_cfg = SKILL_CONFIG.get(sid, {})
+            # Upgradable skills come only from the equipped weapon; a stale
+            # saved level must not list them on the Skill screen.
+            if int(skill_cfg.get('is_upgrade', 0) or 0) == 1:
+                continue
             priority = int(skill_cfg.get('priority', 0))
             extra_skills.append((sid, slv, priority))
     # Sort by priority descending so highest priority gets indexPos 4
