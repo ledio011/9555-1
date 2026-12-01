@@ -25569,10 +25569,9 @@ def _wild_boss_entry_check(char, boss_id, now=None):
                     >= max(0, int(row.get('limit', 0) or 0))):
                 return False, 'daily_limit', row, 0
             in_scene = sum(
-                1 for peer_id, (peer_conn, peer) in list(ALL_CONNECTIONS.items())
-                if peer_id != char_id and peer_conn and peer
-                and is_current_character_connection(peer_conn, peer)
-                and str(peer.get('map_id', '')) == map_id
+                1 for peer_id, _peer_conn, peer in _wild_boss_scene_chars(
+                    map_id, record)
+                if peer_id != char_id
                 and str(peer.get('active_copy_id', '')) == map_id
                 and str(peer.get('_wild_boss_boss_id', '')) == str(boss_id)
                 and int(peer.get('_wild_boss_event_start', 0) or 0) == event_start
@@ -25607,7 +25606,7 @@ def _wild_boss_entry_commit(char, boss_id, event_start):
             record.setdefault('participants', {})[str(char_id)] = True
             committed = True
     if committed:
-        save_chars(all_accounts_chars)
+        schedule_character_db_save(urgent=True)
     return committed
 
 
@@ -25745,7 +25744,23 @@ def _wild_boss_activity_payload(char, now=None):
     return encode_sproto([(0, activities)])
 
 
-def _wild_boss_scene_chars(map_id):
+def _wild_boss_scene_chars(map_id, record=None):
+    participants = record.get('participants') if isinstance(record, dict) else None
+    if isinstance(participants, dict) and participants:
+        with WILD_BOSS_LOCK:
+            participant_ids = tuple(participants)
+        result = []
+        for participant_id in participant_ids:
+            try:
+                char_id = int(participant_id)
+            except (TypeError, ValueError):
+                continue
+            conn, char = ALL_CONNECTIONS.get(char_id, (None, None))
+            if (conn and char and str(char.get('map_id', '')) == str(map_id)
+                    and is_current_character_connection(conn, char)):
+                result.append((char_id, conn, char))
+        return result
+
     result = []
     for char_id, (conn, char) in list(ALL_CONNECTIONS.items()):
         if (conn and char and str(char.get('map_id', '')) == str(map_id)
@@ -25767,7 +25782,8 @@ def _wild_boss_send_result(row, record, won):
     if not _wild_boss_rank_rows(record):
         return
     delivered = _wild_boss_distribute_rewards(row, record) if won else {}
-    for char_id, conn, char in _wild_boss_scene_chars(record.get('map_id', '')):
+    for char_id, conn, char in _wild_boss_scene_chars(
+            record.get('map_id', ''), record):
         if (str(char.get('_wild_boss_boss_id', '')) != str(row.get('id', ''))
                 or int(char.get('_wild_boss_event_start', 0) or 0)
                 != int(record.get('event_start', 0) or 0)):
@@ -25787,9 +25803,10 @@ def _wild_boss_send_result(row, record, won):
 
 def _wild_boss_remove_instance(key, inst_id, map_id):
     with WILD_BOSS_LOCK:
-        if WILD_BOSS_EVENTS.get(key, {}).get('inst_id') != int(inst_id):
+        record = WILD_BOSS_EVENTS.get(key, {})
+        if record.get('inst_id') != int(inst_id):
             return
-        for _char_id, conn, _char in _wild_boss_scene_chars(map_id):
+        for _char_id, conn, _char in _wild_boss_scene_chars(map_id, record):
             send_rpc_push_safe(conn, 506, encode_sproto([(0, int(inst_id))]))
         NPC_HP_MAP.pop(int(inst_id), None)
         NPC_INST_MAP.pop(int(inst_id), None)
@@ -25802,37 +25819,43 @@ def _wild_boss_remove_instance(key, inst_id, map_id):
 def _wild_boss_auto_exit(key):
     row = WILD_BOSS_CONFIG.get(str(key[0]), {})
     map_id = str(row.get('map_id', ''))
-    for _char_id, conn, char in _wild_boss_scene_chars(map_id):
-        if (str(char.get('_wild_boss_boss_id', '')) != str(key[0])
-                or int(char.get('_wild_boss_event_start', 0) or 0) != int(key[1])):
-            continue
-        return_map = str(char.get('pre_copy_map') or '101')
-        return_pos = char.get('pre_copy_pos')
-        if (return_map not in MAP_CONFIG
-                or _wild_boss_map_id(return_map)):
-            return_map = '101' if '101' in MAP_CONFIG else '11'
-        valid_return_pos = (
-            isinstance(return_pos, (list, tuple))
-            and len(return_pos) >= 4
-            and all(isinstance(value, (int, float))
-                    for value in return_pos[:4])
-            and is_map_position_within_bounds(return_map, return_pos)
-        )
-        if not valid_return_pos:
-            return_pos = (configured_map_birth_position(return_map)
-                          or default_map_spawn_position(return_map))
-        _wild_boss_record_attempt_event(
-            char, key[0], key[1], charge=False)
-        char['_wild_boss_boss_id'] = ''
-        char['_wild_boss_event_start'] = 0
-        char['active_copy_id'] = None
-        start_map_transition(
-            conn, char, return_map,
-            lambda tag, data: send_rpc_push_safe(conn, tag, data),
-            override_pos=list(return_pos))
-        char['pre_copy_map'] = None
-        char['pre_copy_pos'] = None
-        save_chars(all_accounts_chars)
+    record = WILD_BOSS_EVENTS.get(key)
+    changed = False
+    try:
+        for _char_id, conn, char in _wild_boss_scene_chars(map_id, record):
+            if (str(char.get('_wild_boss_boss_id', '')) != str(key[0])
+                    or int(char.get('_wild_boss_event_start', 0) or 0) != int(key[1])):
+                continue
+            changed = True
+            return_map = str(char.get('pre_copy_map') or '101')
+            return_pos = char.get('pre_copy_pos')
+            if (return_map not in MAP_CONFIG
+                    or _wild_boss_map_id(return_map)):
+                return_map = '101' if '101' in MAP_CONFIG else '11'
+            valid_return_pos = (
+                isinstance(return_pos, (list, tuple))
+                and len(return_pos) >= 4
+                and all(isinstance(value, (int, float))
+                        for value in return_pos[:4])
+                and is_map_position_within_bounds(return_map, return_pos)
+            )
+            if not valid_return_pos:
+                return_pos = (configured_map_birth_position(return_map)
+                              or default_map_spawn_position(return_map))
+            _wild_boss_record_attempt_event(
+                char, key[0], key[1], charge=False)
+            char['_wild_boss_boss_id'] = ''
+            char['_wild_boss_event_start'] = 0
+            char['active_copy_id'] = None
+            start_map_transition(
+                conn, char, return_map,
+                lambda tag, data: send_rpc_push_safe(conn, tag, data),
+                override_pos=list(return_pos))
+            char['pre_copy_map'] = None
+            char['pre_copy_pos'] = None
+    finally:
+        if changed:
+            save_chars(all_accounts_chars)
 
 
 def _wild_boss_finish(key, won, killer_id=0):
@@ -25877,7 +25900,8 @@ def _wild_boss_finish(key, won, killer_id=0):
         print(f"[WILD BOSS] rank-1 congratulations boss={key[0]} "
               f"player={winner.get('id')} delivered={delivered}")
     exit_at = int(record['end_time'])
-    for _char_id, conn, char in _wild_boss_scene_chars(record.get('map_id', '')):
+    for _char_id, conn, char in _wild_boss_scene_chars(
+            record.get('map_id', ''), record):
         if (str(char.get('_wild_boss_boss_id', '')) == str(key[0])
                 and int(char.get('_wild_boss_event_start', 0) or 0) == int(key[1])):
             send_rpc_push_safe(conn, 629, encode_sproto([(0, exit_at), (1, 2)]))
@@ -25993,7 +26017,8 @@ def _wild_boss_ai_tick_locked(key, record):
     npc_cfg = NPC_CONFIG.get(npc_id, {})
     ai_cfg = AI_DATA_CONFIG.get(str(npc_cfg.get('ai_data_id') or ''), {})
     members = [
-        member for member in _wild_boss_scene_chars(record.get('map_id', ''))
+        member for member in _wild_boss_scene_chars(
+            record.get('map_id', ''), record)
         if (str(member[2].get('_wild_boss_boss_id', '')) == str(key[0])
             and int(member[2].get('_wild_boss_event_start', 0) or 0) == int(key[1])
             and int(member[2].get('hp', 0) or 0) > 0)
@@ -26119,6 +26144,7 @@ def _wild_boss_ai_tick_locked(key, record):
             ]))
             send_rpc_push_safe(member_conn, 511, encode_sproto([(0, damage_items)]))
         schedule_character_db_save()  # per-hit HP: delayed save, not a full write per hit
+    relife_state_changed = False
     for _victim_id, victim_conn, victim_char in downed:
         if supports_normal_relife(str(victim_char.get('map_id', ''))):
             death_count = int(victim_char.get('death_count', 0) or 0) + 1
@@ -26128,8 +26154,10 @@ def _wild_boss_ai_tick_locked(key, record):
                 str(victim_char.get('map_id', ''))) == 2 else 1
             offer = remember_relife_offer(
                 victim_char, relife_type, relife_cfg.get('use_count', 1), '9011')
+            relife_state_changed = True
             send_rpc_push_safe(victim_conn, 618, offer)
-            save_chars(all_accounts_chars)
+    if relife_state_changed:
+        save_chars(all_accounts_chars)
 
 
 def _wild_boss_apply_hit(conn, char, target_id, client_dmg, skill_id,
@@ -26228,7 +26256,8 @@ def _wild_boss_apply_hit(conn, char, target_id, client_dmg, skill_id,
             record.setdefault('participants', {})[char_id] = True
         stats = get_npc_attr(npc_id)
         stats['hp_max'] = int(record.get('hp_max', stats['hp_max']))
-        for _peer_id, peer_conn, peer_char in _wild_boss_scene_chars(record.get('map_id', '')):
+        for _peer_id, peer_conn, peer_char in _wild_boss_scene_chars(
+                record.get('map_id', ''), record):
             if (str(peer_char.get('_wild_boss_boss_id', '')) == boss_id
                     and int(peer_char.get('_wild_boss_event_start', 0) or 0)
                     == event_start):
