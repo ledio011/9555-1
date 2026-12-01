@@ -182,6 +182,9 @@ GOTHAM_SHARED_NPC_BY_INSTANCE = {}
 GOTHAM_NPC_LOCK = threading.RLock()
 GOTHAM_ACTIVITY_CONFIG = {}
 GOTHAM_AOI_TRACK = {}  # connection identity -> {shared slot: current instance ID}
+GOTHAM_BOSS_TIMER_RANGE = {}  # connection identity -> boss slots currently in range
+GOTHAM_BOSS_TIMER_LAST_NOTICE = {}  # connection identity -> last respawn notice time
+GOTHAM_BOSS_TIMER_NOTICE_SECONDS = 5
 GOTHAM_AI_TASK = None
 GOTHAM_AI_LOCK = threading.Lock()
 GOTHAM_ESCORT_DAMAGE = {}  # NPC instance ID -> {character ID: applied damage}
@@ -15048,10 +15051,45 @@ def gotham_broadcast(tag, data, exclude_char_id=None, map_id=GOTHAM_MAP_ID):
 
 
 def clear_gotham_npc_aoi(conn, send_remove=False):
+    GOTHAM_BOSS_TIMER_RANGE.pop(id(conn), None)
+    GOTHAM_BOSS_TIMER_LAST_NOTICE.pop(id(conn), None)
     tracked = GOTHAM_AOI_TRACK.pop(id(conn), {})
     if send_remove:
         for inst_id in tracked.values():
             send_rpc_push_safe(conn, 506, encode_sproto([(0, int(inst_id))]))
+
+
+def _gotham_boss_time_left_text(seconds):
+    seconds = max(0, int(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours:02d}h:{minutes:02d}m:{secs:02d}s"
+    if minutes:
+        return f"{minutes:02d}m:{secs:02d}s"
+    return f"{secs:02d}s"
+
+
+def _gotham_boss_timer_notice(conn, slot_key, slot):
+    """Tell a player who just came into range how long until the boss respawns."""
+    now = time.time()
+    if slot is not None and slot.get("inst_id") is not None:
+        return
+    respawn_at = float((slot or {}).get("respawn_at", 0) or 0)
+    if slot is None:
+        with GOTHAM_BOSS_RESPAWN_LOCK:
+            respawn_at = float(GOTHAM_BOSS_RESPAWNS.get(slot_key, 0) or 0)
+    remaining = respawn_at - now
+    if remaining <= 0:
+        return
+    conn_key = id(conn)
+    # The client keeps a notice up for a few seconds; do not stack another one.
+    if now - GOTHAM_BOSS_TIMER_LAST_NOTICE.get(conn_key, 0) < GOTHAM_BOSS_TIMER_NOTICE_SECONDS:
+        return
+    if send_rpc_push_safe(conn, 529, encode_sproto([
+            (0, f"Time left: {_gotham_boss_time_left_text(math.ceil(remaining))}"),
+            (1, True)])):
+        GOTHAM_BOSS_TIMER_LAST_NOTICE[conn_key] = now
 
 
 def update_gotham_npc_aoi(conn, char):
@@ -15078,6 +15116,8 @@ def update_gotham_npc_aoi(conn, char):
     radius_sq = radius_units * radius_units
     tracked = GOTHAM_AOI_TRACK.setdefault(conn_key, {})
     visible_slots = set()
+    range_bosses = set()
+    previous_range_bosses = GOTHAM_BOSS_TIMER_RANGE.get(conn_key, set())
     for spec in gotham_shared_npc_specs(map_id):
         slot_key = str(spec["slot"])
         slot = GOTHAM_SHARED_NPC_SLOTS.get(slot_key)
@@ -15092,6 +15132,10 @@ def update_gotham_npc_aoi(conn, char):
         if dx * dx + dz * dz > radius_sq:
             continue
         visible_slots.add(slot_key)
+        if spec.get("is_boss"):
+            range_bosses.add(slot_key)
+            if slot_key not in previous_range_bosses:
+                _gotham_boss_timer_notice(conn, slot_key, slot)
         if inst_id is None:
             inst_id, attr = gotham_shared_npc_for_spawn(spec)
             if inst_id is None or attr is None:
@@ -15115,6 +15159,7 @@ def update_gotham_npc_aoi(conn, char):
                                NPC_HP_MAP.get(inst_id, 0))
 
     _spawn_guild_city_vehicle(conn, map_id, tracked, visible_slots)
+    GOTHAM_BOSS_TIMER_RANGE[conn_key] = range_bosses
     for slot_key, inst_id in list(tracked.items()):
         if slot_key not in visible_slots or int(NPC_HP_MAP.get(inst_id, 0) or 0) <= 0:
             send_rpc_push_safe(conn, 506, encode_sproto([(0, int(inst_id))]))
