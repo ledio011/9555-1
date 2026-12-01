@@ -3555,19 +3555,35 @@ CHARACTER_DB_SAVE_LOCK = threading.Lock()
 CHARACTER_DB_SAVE_TIMER = None
 CHARACTER_DB_SAVE_DIRTY = False
 CHARACTER_DB_SAVE_WRITING = False
-CHARACTER_DB_SAVE_INTERVAL_SECONDS = 2.0
+CHARACTER_DB_SAVE_INTERVAL_SECONDS = 10.0
 CHARACTER_DB_SAVE_RETRY_SECONDS = 5.0
 
 
-def schedule_character_db_save():
-    """Coalesce deferred character changes outside latency-sensitive handlers."""
-    global CHARACTER_DB_SAVE_TIMER, CHARACTER_DB_SAVE_DIRTY
+CHARACTER_DB_URGENT_SAVE_SECONDS = 0.4
+CHARACTER_DB_SAVE_TIMER_DUE = 0.0
+
+
+def schedule_character_db_save(urgent=False):
+    """Coalesce deferred character changes outside latency-sensitive handlers.
+
+    urgent=True keeps the write off the connection thread but shortens the
+    wait, for changes (mail, gang membership) that should reach disk quickly.
+    """
+    global CHARACTER_DB_SAVE_TIMER, CHARACTER_DB_SAVE_DIRTY, CHARACTER_DB_SAVE_TIMER_DUE
     with CHARACTER_DB_SAVE_LOCK:
         CHARACTER_DB_SAVE_DIRTY = True
-        if CHARACTER_DB_SAVE_TIMER is not None or CHARACTER_DB_SAVE_WRITING:
+        if CHARACTER_DB_SAVE_WRITING:
             return
+        delay = (CHARACTER_DB_URGENT_SAVE_SECONDS if urgent
+                 else CHARACTER_DB_SAVE_INTERVAL_SECONDS)
+        due = time.time() + delay
+        if CHARACTER_DB_SAVE_TIMER is not None:
+            if due >= CHARACTER_DB_SAVE_TIMER_DUE:
+                return
+            CHARACTER_DB_SAVE_TIMER.cancel()
+        CHARACTER_DB_SAVE_TIMER_DUE = due
         timer = threading.Timer(
-            CHARACTER_DB_SAVE_INTERVAL_SECONDS, _flush_character_db_save)
+            delay, _flush_character_db_save)
         timer.daemon = True
         CHARACTER_DB_SAVE_TIMER = timer
         timer.start()
@@ -3575,7 +3591,7 @@ def schedule_character_db_save():
 
 def _flush_character_db_save():
     global CHARACTER_DB_SAVE_TIMER, CHARACTER_DB_SAVE_DIRTY
-    global CHARACTER_DB_SAVE_WRITING
+    global CHARACTER_DB_SAVE_WRITING, CHARACTER_DB_SAVE_TIMER_DUE
     with CHARACTER_DB_SAVE_LOCK:
         if CHARACTER_DB_SAVE_TIMER is not threading.current_thread():
             return
@@ -3595,9 +3611,11 @@ def _flush_character_db_save():
             if not save_succeeded:
                 CHARACTER_DB_SAVE_DIRTY = True
             if CHARACTER_DB_SAVE_DIRTY and CHARACTER_DB_SAVE_TIMER is None:
+                delay = (CHARACTER_DB_SAVE_INTERVAL_SECONDS if save_succeeded
+                         else CHARACTER_DB_SAVE_RETRY_SECONDS)
+                CHARACTER_DB_SAVE_TIMER_DUE = time.time() + delay
                 timer = threading.Timer(
-                    (CHARACTER_DB_SAVE_INTERVAL_SECONDS if save_succeeded
-                     else CHARACTER_DB_SAVE_RETRY_SECONDS),
+                    delay,
                     _flush_character_db_save)
                 timer.daemon = True
                 CHARACTER_DB_SAVE_TIMER = timer
@@ -16005,6 +16023,9 @@ def spawn_map_npcs(conn, map_id, picked_char=None):
             print(f"[GUILD BATTLE] suppressed unassigned map spawn "
                   f"player={picked_char.get('id') if picked_char else '-'}")
             return
+        # NPCs are shared per match and replayed to each client at map_ready.
+        _guild_battle_ensure_npcs(entry.get('match_key'), picked_char)
+        return
     if map_str in PRISON_NPC_AOI_MAP_IDS:
         # Prison enemies are created after map_ready and streamed to the client.
         return
@@ -16211,8 +16232,6 @@ def spawn_map_npcs(conn, map_id, picked_char=None):
                     track_mission_72_copy_spawn(picked_char, inst_id)
                 elif map_str == UNDERGROUND_COPY_ID and inst_id:
                     track_underground_copy_spawn(picked_char, inst_id)
-                if map_str == '1501' and inst_id:
-                    _guild_battle_register_npc(inst_id, conn, picked_char, m)
 
     # The active city-capture vehicle is configured by GuildCaptureData and
     # has one shared server instance across players in that map.
@@ -23034,7 +23053,11 @@ def claim_mail_reward_entries(picked_char, mail_entries, all_chars, conn, send_r
     if int(picked_char.get('level', 1)) > old_level:
         advance_missions(picked_char, None, 'level')
 
-    if not save_chars(all_chars):
+    _claim_t0 = time.time()
+    _claim_saved = save_chars(all_chars)
+    print(f"[MAIL CLAIM] char={picked_char.get('id')} mails={[m.get('mailId') for m in mail_entries]} "
+          f"rewards={len(rewards)} save_ok={bool(_claim_saved)} save_ms={(time.time() - _claim_t0) * 1000:.0f}")
+    if not _claim_saved:
         restore_character_reward_state(picked_char, snapshot)
         print(f"[MAIL] claim persistence failed char={picked_char.get('id')}")
         return 'persistence_failed'
@@ -27241,18 +27264,413 @@ def _guild_battle_record_kill(char, npc_id=None, victim=None):
     return True
 
 
-def _guild_battle_register_npc(inst_id, conn, char, spawn_row):
-    if not inst_id or not conn or not char:
+GUILD_BATTLE_NPC_AI = {}
+GUILD_BATTLE_NPC_AI_LOCK = threading.RLock()
+GUILD_BATTLE_NPC_AI_TASK = None
+GUILD_BATTLE_EMPTY_GRACE_SECONDS = 30
+
+
+def _guild_battle_register_npc(inst_id, match_key, spawn_row, level):
+    """One server NPC per authored spawn row, shared by every player in the match."""
+    if not inst_id or not match_key:
         return
     with GUILD_BATTLE_NPC_LOCK:
         GUILD_BATTLE_NPC_META[int(inst_id)] = {
-            'conn': conn,
-            'char_id': int(char.get('id', 0) or 0),
-            'match_key': str(char.get('_guild_battle_match_key', '')),
+            'match_key': str(match_key),
+            'level': max(1, int(level or 1)),
             'spawn': dict(spawn_row),
-            'timer': None,
             'respawning': False,
         }
+    now = time.time()
+    with GUILD_BATTLE_NPC_AI_LOCK:
+        GUILD_BATTLE_NPC_AI[int(inst_id)] = {
+            'match_key': str(match_key),
+            'nid': str(spawn_row.get('nid', '')),
+            'level': max(1, int(level or 1)),
+            'home_x': int(spawn_row.get('x', 0)),
+            'home_z': int(spawn_row.get('z', 0)),
+            'position': (int(spawn_row.get('x', 0)), int(spawn_row.get('z', 0))),
+            'heading': int(spawn_row.get('o', 0)),
+            'target_id': 0, 'attack_until': 0, 'next_attack_at': 0,
+            'skill_ready_at': {}, 'patrol_target': None, 'patrol_next_at': now,
+            'moving': False, 'last_move_at': now, 'move_waypoint': None,
+        }
+    global GUILD_BATTLE_NPC_AI_TASK
+    with GUILD_BATTLE_NPC_LOCK:
+        if GUILD_BATTLE_NPC_AI_TASK is None or not GUILD_BATTLE_NPC_AI_TASK.is_alive():
+            GUILD_BATTLE_NPC_AI_TASK = RepeatingTask(
+                0.2, _guild_battle_npc_ai_tick).start()
+
+
+def _guild_battle_broadcast(match_key, tag, data, exclude_id=0):
+    for peer_conn, peer_char in _guild_battle_online_players(match_key):
+        if exclude_id and int(peer_char.get('id', 0) or 0) == int(exclude_id):
+            continue
+        send_rpc_push_safe(peer_conn, tag, data)
+
+
+def _guild_battle_create_npc(match_key, spawn, level):
+    nid = str(spawn.get('nid', ''))
+    cfg = NPC_CONFIG.get(nid, {})
+    inst_id, attr = build_npc_attr_sproto(
+        nid, cfg.get('name', f"Monster_{nid}"),
+        int(spawn.get('x', 0)), int(spawn.get('z', 0)), int(spawn.get('o', 0)),
+        player_level=level, map_id='1501')
+    if not inst_id:
+        return 0, None
+    NPC_INSTANCE_MAP[inst_id] = '1501'
+    _guild_battle_register_npc(inst_id, match_key, spawn, level)
+    return inst_id, attr
+
+
+def _guild_battle_ensure_npcs(match_key, char):
+    """Create the match's NPCs once; later players only receive the live ones."""
+    if not match_key or not char:
+        return
+    with GUILD_BATTLE_SCENE_LOCK:
+        scene = GUILD_BATTLE_SCENES.setdefault(
+            match_key, {'start_sent': False, 'npcs': {}})
+        if scene.get('npcs_spawned'):
+            return
+        scene['npcs_spawned'] = True
+    level = max(1, int(char.get('level', 1) or 1))
+    for spawn in MONSTER_DATA.get('1501', []):
+        _guild_battle_create_npc(match_key, spawn, level)
+
+
+def _guild_battle_send_npcs(conn, match_key):
+    """Send every living match NPC at its current position and HP."""
+    with GUILD_BATTLE_NPC_LOCK:
+        live = [(inst_id, dict(meta)) for inst_id, meta in GUILD_BATTLE_NPC_META.items()
+                if meta.get('match_key') == match_key and not meta.get('respawning')]
+    for inst_id, meta in live:
+        hp = int(NPC_HP_MAP.get(inst_id, 0) or 0)
+        nid = str(NPC_INST_MAP.get(inst_id, ''))
+        if inst_id in DEAD_NPC_SET or hp <= 0 or not nid:
+            continue
+        with GUILD_BATTLE_NPC_AI_LOCK:
+            state = GUILD_BATTLE_NPC_AI.get(inst_id) or {}
+            pos = state.get('position') or (meta['spawn'].get('x', 0), meta['spawn'].get('z', 0))
+            heading = int(state.get('heading', meta['spawn'].get('o', 0)) or 0)
+        _inst, attr = build_npc_attr_sproto(
+            nid, NPC_CONFIG.get(nid, {}).get('name', f"Monster_{nid}"),
+            int(pos[0]), int(pos[1]), heading, existing_inst_id=inst_id,
+            player_level=meta['level'], map_id='1501')
+        if send_rpc_push_safe(conn, 509, encode_sproto([(0, attr)])):
+            sync_npc_attrs_rpc(conn, inst_id, get_npc_attr(nid, meta['level']), hp)
+
+
+def _guild_battle_npc_match_key(inst_id):
+    with GUILD_BATTLE_NPC_LOCK:
+        meta = GUILD_BATTLE_NPC_META.get(int(inst_id))
+        return meta.get('match_key') if meta else None
+
+
+def _guild_battle_sync_player(conn, char):
+    """Replay the scene state the client discards while its map is still loading."""
+    entry = _guild_battle_entry_for_char(char)
+    match_key = char.get('_guild_battle_match_key')
+    if not entry or not match_key or entry.get('match_key') != match_key:
+        return False
+    _guild_battle_ensure_npcs(match_key, char)
+    _guild_battle_send_npcs(conn, match_key)
+    start = _guild_battle_round_start(
+        entry['event']['selection_start'], entry['round'], entry['cfg'])
+    wait = max(0, int(entry['cfg'].get('wait_time', 10) or 0))
+    end = start + wait + max(0, int(entry['cfg'].get('duration', 1800) or 0))
+    if entry.get('combat_started'):
+        send_rpc_push_safe(conn, 629, encode_sproto([(0, end), (1, 2)]))
+        send_rpc_push_safe(conn, 670, encode_sproto([]))
+    else:
+        send_rpc_push_safe(conn, 629, encode_sproto([(0, start + wait), (1, 1)]))
+    return True
+
+
+def _guild_battle_npc_retarget(inst_id, attacker):
+    try:
+        attacker_id = int(attacker.get('id', 0) or 0)
+        if attacker_id <= 0 or int(attacker.get('hp', 0) or 0) <= 0:
+            return False
+    except (AttributeError, TypeError, ValueError):
+        return False
+    now = time.time()
+    with GUILD_BATTLE_NPC_AI_LOCK:
+        state = GUILD_BATTLE_NPC_AI.get(int(inst_id))
+        if (not state
+                or state['match_key'] != attacker.get('_guild_battle_match_key')
+                or int(inst_id) in DEAD_NPC_SET):
+            return False
+        if (state.get('target_id') != attacker_id
+                or float(state.get('attack_until', 0) or 0) <= now):
+            ai_cfg = AI_DATA_CONFIG.get(
+                str(NPC_CONFIG.get(state['nid'], {}).get('ai_data_id') or ''), {})
+            low = max(0, int(ai_cfg.get('action_min_time', 5000) or 5000))
+            high = max(low, int(ai_cfg.get('action_max_time', 6000) or 6000))
+            state['attack_until'] = now + random.uniform(low, high) / 1000.0
+        state['target_id'] = attacker_id
+        state['patrol_target'] = None
+    return True
+
+
+def _guild_battle_npc_ai_tick():
+    now = time.time()
+    with GUILD_BATTLE_NPC_AI_LOCK:
+        snapshots = [(i, dict(s)) for i, s in GUILD_BATTLE_NPC_AI.items()]
+    players_by_match = {}
+    started_by_match = {}
+
+    def live_state(inst_id):
+        return GUILD_BATTLE_NPC_AI.get(inst_id)
+
+    def send_move(players, inst_id, x, z, heading, stop, walk):
+        pos_data = encode_sproto([(0, int(x)), (1, 0), (2, int(z)), (3, int(heading))])
+        character = encode_sproto([
+            (0, int(inst_id)), (1, encode_sproto([(0, pos_data)])), (2, bool(walk))])
+        payload = encode_sproto([(0, character)])
+        for peer_conn, _peer in players:
+            send_rpc_push_safe(peer_conn, 513 if stop else 507, payload)
+
+    def stop_npc(players, inst_id):
+        with GUILD_BATTLE_NPC_AI_LOCK:
+            state = live_state(inst_id)
+            if not state or not state.get('moving'):
+                return
+            x, z = state['position']
+            heading = int(state.get('heading', 0) or 0)
+            state['moving'] = False
+            state['last_move_at'] = now
+            state['move_waypoint'] = None
+        send_move(players, inst_id, x, z, heading, True, False)
+
+    def move_npc(players, inst_id, target_x, target_z, speed, walk):
+        with GUILD_BATTLE_NPC_AI_LOCK:
+            state = live_state(inst_id)
+            if not state:
+                return
+            cur_x, cur_z = state['position']
+            dx, dz = float(target_x) - cur_x, float(target_z) - cur_z
+            distance = math.hypot(dx, dz)
+            if distance <= 1:
+                return
+            elapsed = min(0.5, max(0.05, now - float(state.get('last_move_at', now) or now)))
+            step = min(max(0.1, float(speed)) * elapsed * 100.0, distance)
+            state['position'] = (int(round(cur_x + dx / distance * step)),
+                                 int(round(cur_z + dz / distance * step)))
+            heading = int(round(math.degrees(math.atan2(dx, dz)) * 100)) % 36000
+            state['heading'] = heading
+            state['last_move_at'] = now
+            waypoint = (int(target_x), int(target_z), bool(walk))
+            previous = state.get('move_waypoint')
+            broadcast = (not state.get('moving') or previous is None
+                         or previous[2] != waypoint[2]
+                         or math.hypot(previous[0] - waypoint[0],
+                                       previous[1] - waypoint[1]) >= 100)
+            state['moving'] = True
+            if broadcast:
+                state['move_waypoint'] = waypoint
+        if broadcast:
+            send_move(players, inst_id, target_x, target_z, heading, False, walk)
+
+    try:
+        for inst_id, snap in snapshots:
+            match_key = snap['match_key']
+            if match_key not in players_by_match:
+                players_by_match[match_key] = _guild_battle_online_players(match_key)
+                started = False
+                for _c, member in players_by_match[match_key]:
+                    entry = _guild_battle_entry_for_char(member)
+                    if entry and entry.get('match_key') == match_key:
+                        started = bool(entry.get('combat_started'))
+                        break
+                started_by_match[match_key] = started
+            players = players_by_match[match_key]
+            if (inst_id in DEAD_NPC_SET or int(NPC_HP_MAP.get(inst_id, 0) or 0) <= 0
+                    or inst_id not in NPC_INST_MAP):
+                with GUILD_BATTLE_NPC_AI_LOCK:
+                    GUILD_BATTLE_NPC_AI.pop(inst_id, None)
+                continue
+            if not players:
+                continue
+            if not started_by_match.get(match_key):
+                with GUILD_BATTLE_NPC_AI_LOCK:
+                    state = live_state(inst_id)
+                    if state:
+                        state['target_id'] = 0
+                        state['attack_until'] = 0
+                stop_npc(players, inst_id)
+                continue
+
+            npc_id = snap['nid']
+            npc_cfg = NPC_CONFIG.get(npc_id, {})
+            ai_cfg = AI_DATA_CONFIG.get(str(npc_cfg.get('ai_data_id') or ''), {})
+            if not ai_cfg:
+                continue
+            attack_distance = max(
+                0.5, (int(ai_cfg.get('around_min_distance', 100) or 100)
+                      + int(ai_cfg.get('around_max_distance', 200) or 200)) / 200.0)
+            skills = _prison_npc_skills(npc_cfg, attack_distance, include_model_radii=True)
+            mx_cm, mz_cm = snap['position']
+            mx, mz = mx_cm / 100.0, mz_cm / 100.0
+            home_x, home_z = snap['home_x'], snap['home_z']
+            return_distance = max(0, int(ai_cfg.get('return_distance', 500) or 0)) / 100.0
+            home_distance = math.hypot(mx_cm - home_x, mz_cm - home_z) / 100.0
+            walk_speed = max(0.1, float(npc_cfg.get('walk_speed') or 10) / 10.0)
+            run_speed = max(0.1, float(npc_cfg.get('move_speed') or 50) / 10.0)
+
+            alive = [(c, m) for c, m in players if int(m.get('hp', 0) or 0) > 0]
+            target = next(((c, m) for c, m in alive
+                           if int(m.get('id', 0) or 0) == int(snap.get('target_id', 0) or 0)), None)
+            if target and float(snap.get('attack_until', 0) or 0) <= now:
+                target = None
+            if not target and int(ai_cfg.get('lock_type', 0) or 0) == 1 and alive:
+                search_radius = max(0, int(npc_cfg.get('search_radius', 0) or 0))
+                configured_lock = int(ai_cfg.get('lock_distance', -1) or -1)
+                lock_distance = (
+                    configured_lock if search_radius <= 0 and configured_lock >= 0
+                    else search_radius if configured_lock < 0
+                    else min(search_radius, configured_lock))
+                best = None
+                for c, m in alive:
+                    pos = m.get('pos') or default_map_spawn_position('1501')
+                    dist = math.hypot(int(pos[0]) - mx_cm, int(pos[2]) - mz_cm)
+                    if lock_distance > 0 and dist <= lock_distance and (
+                            best is None or dist < best[0]):
+                        best = (dist, c, m)
+                if best:
+                    low = max(0, int(ai_cfg.get('action_min_time', 5000) or 5000))
+                    high = max(low, int(ai_cfg.get('action_max_time', 6000) or 6000))
+                    target = (best[1], best[2])
+                    with GUILD_BATTLE_NPC_AI_LOCK:
+                        state = live_state(inst_id)
+                        if state:
+                            state['target_id'] = int(best[2].get('id', 0) or 0)
+                            state['attack_until'] = now + random.uniform(low, high) / 1000.0
+            if not target:
+                with GUILD_BATTLE_NPC_AI_LOCK:
+                    state = live_state(inst_id)
+                    if state and state.get('target_id'):
+                        state['target_id'] = 0
+                        state['attack_until'] = 0
+                        state['patrol_target'] = None
+                        state['patrol_next_at'] = now
+            elif return_distance > 0 and home_distance > return_distance:
+                with GUILD_BATTLE_NPC_AI_LOCK:
+                    state = live_state(inst_id)
+                    if state:
+                        state['target_id'] = 0
+                        state['patrol_target'] = None
+                target = None
+                move_npc(players, inst_id, home_x, home_z, walk_speed, True)
+                continue
+
+            if target:
+                if not skills:
+                    continue
+                target_conn, target_char = target
+                target_id = int(target_char.get('id', 0) or 0)
+                tpos = target_char.get('pos') or default_map_spawn_position('1501')
+                px_cm, pz_cm = int(tpos[0]), int(tpos[2])
+                dx, dz = px_cm / 100.0 - mx, pz_cm / 100.0 - mz
+                distance = math.hypot(dx, dz)
+                max_range = max(skill_range for _sid, skill_range, *_ in skills)
+                if distance > max_range:
+                    move_npc(
+                        players, inst_id,
+                        px_cm - int(dx / distance * max_range * 100),
+                        pz_cm - int(dz / distance * max_range * 100),
+                        run_speed, False)
+                    continue
+                stop_npc(players, inst_id)
+                if float(snap.get('next_attack_at', 0) or 0) > now:
+                    continue
+                ready = [s for s in skills if distance <= s[1]
+                         and float(snap.get('skill_ready_at', {}).get(s[0], 0) or 0) <= now]
+                if not ready:
+                    continue
+                top = max(int(SKILL_CONFIG[s[0]].get('priority', 0) or 0) for s in ready)
+                skill_id = random.choice([
+                    s[0] for s in ready
+                    if int(SKILL_CONFIG[s[0]].get('priority', 0) or 0) == top])
+                skill_cfg = SKILL_CONFIG[skill_id]
+                effect_id = str(skill_cfg.get('eff0') or '10000')
+                cooldown = max(0, int(skill_cfg.get('cooldown_ms', 0) or 0)) / 1000.0
+                min_cd = max(0, int(ai_cfg.get('skill_cd_min', 1000) or 1000))
+                max_cd = max(min_cd, int(ai_cfg.get('skill_cd_max', 3000) or 3000))
+                with GUILD_BATTLE_NPC_AI_LOCK:
+                    state = live_state(inst_id)
+                    if state:
+                        state['skill_ready_at'][skill_id] = now + cooldown
+                        state['next_attack_at'] = now + random.uniform(min_cd, max_cd) / 1000.0
+                damage, hit, critical = get_combat_damage(
+                    get_npc_attr(npc_id, snap['level']),
+                    get_character_stats(target_char), skill_id, 0,
+                    effinfo_id=effect_id, attacker_is_npc=True)
+                if not hit or damage <= 0:
+                    continue
+                with get_character_transaction_lock(target_char):
+                    if int(target_char.get('hp', 0) or 0) <= 0:
+                        continue
+                    actual = min(int(target_char['hp']), int(damage))
+                    target_char['hp'] -= actual
+                    target_hp = int(target_char['hp'])
+                attack = encode_sproto([
+                    (0, inst_id), (1, target_id), (2, skill_id),
+                    (3, [encode_sproto([(0, target_id), (1, actual)])])])
+                damage_data = encode_sproto([(0, [encode_sproto([
+                    (0, target_id), (1, actual), (2, skill_id),
+                    (3, effect_id), (4, critical)])])])
+                for peer_conn, _peer in players:
+                    send_rpc_push_safe(peer_conn, 508, attack)
+                    send_rpc_push_safe(peer_conn, 511, damage_data)
+                sync_char_attrs_rpc(target_conn, target_char)
+                schedule_character_db_save()
+                if target_hp <= 0 and supports_normal_relife('1501'):
+                    death_count = int(target_char.get('death_count', 0) or 0) + 1
+                    target_char['death_count'] = death_count
+                    relife_cfg = get_relife_config(death_count)
+                    offer = remember_relife_offer(
+                        target_char, relife_offer_type('1501'),
+                        relife_cfg.get('use_count', 1), '9011')
+                    send_rpc_push_safe(target_conn, 618, offer)
+                    save_chars(all_accounts_chars)
+                continue
+
+            if return_distance > 0 and home_distance > return_distance:
+                with GUILD_BATTLE_NPC_AI_LOCK:
+                    state = live_state(inst_id)
+                    if state:
+                        state['patrol_target'] = None
+                move_npc(players, inst_id, home_x, home_z, walk_speed, True)
+                continue
+            patrol_distance = max(0, int(ai_cfg.get('patrol_distance', 0) or 0)) / 100.0
+            if int(ai_cfg.get('patrol_type', 0) or 0) != 1 or patrol_distance <= 0:
+                stop_npc(players, inst_id)
+                continue
+            with GUILD_BATTLE_NPC_AI_LOCK:
+                state = live_state(inst_id)
+                if not state:
+                    continue
+                patrol_target = state.get('patrol_target')
+                if not patrol_target and now >= float(state.get('patrol_next_at', 0) or 0):
+                    patrol_target = (
+                        home_x + int(random.uniform(-patrol_distance, patrol_distance) * 100),
+                        home_z + int(random.uniform(-patrol_distance, patrol_distance) * 100))
+                    state['patrol_target'] = patrol_target
+            if not patrol_target:
+                stop_npc(players, inst_id)
+            elif math.hypot(patrol_target[0] - mx_cm, patrol_target[1] - mz_cm) <= 50:
+                with GUILD_BATTLE_NPC_AI_LOCK:
+                    state = live_state(inst_id)
+                    if state:
+                        state['patrol_target'] = None
+                        state['patrol_next_at'] = now + 2.0
+                stop_npc(players, inst_id)
+            else:
+                move_npc(players, inst_id, patrol_target[0], patrol_target[1],
+                         walk_speed, True)
+    except Exception as exc:
+        print(f"[GUILD BATTLE] npc ai tick failed: {exc}")
+    return True
 
 
 def _guild_battle_schedule_npc_respawn(inst_id):
@@ -27293,61 +27711,61 @@ def _guild_battle_respawn_npc(previous_inst_id):
         meta = GUILD_BATTLE_NPC_META.pop(int(previous_inst_id), None)
     if not meta:
         return
-    char_id = int(meta.get('char_id', 0) or 0)
-    conn, char = ALL_CONNECTIONS.get(char_id, (None, None))
-    entry = _guild_battle_entry_for_char(char) if char else None
-    if (not conn or not char
-            or conn is not meta.get('conn')
-            or str(char.get('map_id', '')) != '1501'
-            or char.get('_guild_battle_match_key') != meta.get('match_key')
-            or not entry or not entry.get('combat_started')):
-        return
-    spawn = meta.get('spawn') or {}
-    nid = str(spawn.get('nid', ''))
-    cfg = NPC_CONFIG.get(nid, {})
-    inst_id, attr = build_npc_attr_sproto(
-        nid, cfg.get('name', f"Monster_{nid}"),
-        int(spawn.get('x', 0)), int(spawn.get('z', 0)),
-        int(spawn.get('o', 0)),
-        player_level=max(1, int(char.get('level', 1) or 1)))
+    match_key = meta.get('match_key')
+    players = _guild_battle_online_players(match_key)
+    # The respawn timer runs even with nobody online, so a reconnecting
+    # player finds the NPC exactly when its timer says it should exist.
+    inst_id, attr = _guild_battle_create_npc(
+        match_key, meta.get('spawn') or {}, meta.get('level', 1))
     if not inst_id:
         return
-    NPC_INSTANCE_MAP[inst_id] = '1501'
-    _guild_battle_register_npc(inst_id, conn, char, spawn)
-    if send_rpc_push_safe(conn, 509, encode_sproto([(0, attr)])):
-        register_slum_npc_ai(
-            conn, char, inst_id, nid, spawn.get('x', 0),
-            spawn.get('z', 0), spawn.get('o', 0))
-        sync_npc_attrs_rpc(
-            conn, inst_id,
-            get_npc_attr(nid, int(char.get('level', 1) or 1)),
-            NPC_HP_MAP.get(inst_id, 0))
+    nid = str(NPC_INST_MAP.get(inst_id, ''))
+    stats = get_npc_attr(nid, meta.get('level', 1))
+    for peer_conn, _peer in players:
+        if send_rpc_push_safe(peer_conn, 509, encode_sproto([(0, attr)])):
+            sync_npc_attrs_rpc(peer_conn, inst_id, stats, NPC_HP_MAP.get(inst_id, 0))
 
 
-def _guild_battle_cleanup_player_npcs(char):
-    if not char:
-        return
-    try:
-        char_id = int(char.get('id', 0) or 0)
-    except (TypeError, ValueError):
-        return
+def _guild_battle_remove_match_npcs(match_key):
     with GUILD_BATTLE_NPC_LOCK:
         instances = [
             inst_id for inst_id, meta in GUILD_BATTLE_NPC_META.items()
-            if int(meta.get('char_id', 0) or 0) == char_id
+            if meta.get('match_key') == match_key
         ]
-        metas = [GUILD_BATTLE_NPC_META.pop(inst_id) for inst_id in instances]
-    for inst_id, meta in zip(instances, metas):
-        timer = meta.get('timer')
-        if timer:
-            timer.cancel()
+        for inst_id in instances:
+            GUILD_BATTLE_NPC_META.pop(inst_id, None)
+    for inst_id in instances:
         NPC_HP_MAP.pop(inst_id, None)
         NPC_INST_MAP.pop(inst_id, None)
         NPC_INSTANCE_MAP.pop(inst_id, None)
         NPC_ATTR_MAP.pop(inst_id, None)
         DEAD_NPC_SET.discard(inst_id)
-        with SLUM_NPC_AI_LOCK:
-            SLUM_NPC_AI_STATES.pop(inst_id, None)
+        with GUILD_BATTLE_NPC_AI_LOCK:
+            GUILD_BATTLE_NPC_AI.pop(inst_id, None)
+    with GUILD_BATTLE_SCENE_LOCK:
+        scene = GUILD_BATTLE_SCENES.get(match_key)
+        if scene:
+            scene['npcs_spawned'] = False
+
+
+def _guild_battle_cleanup_player_npcs(char):
+    """Drop a match's shared NPCs once its last player has left the map."""
+    if not char:
+        return
+    match_key = char.get('_guild_battle_match_key')
+    if not match_key:
+        return
+    remaining = [
+        c for _conn, c in _guild_battle_online_players(match_key)
+        if c is not char
+    ]
+    if remaining:
+        return
+    # Keep NPCs and respawn timers while the round is still running so a
+    # reconnecting player cannot reset them; drop them once the round is over.
+    entry = _guild_battle_entry_for_char(char)
+    if not entry or entry.get('match_key') != match_key:
+        _guild_battle_remove_match_npcs(match_key)
 
 
 def _guild_battle_guess_id(char, event, round_number):
@@ -27580,6 +27998,10 @@ def _guild_battle_return_match_players(match_key):
                 conn, char, lambda tag, data, c=conn: send_rpc_push_safe(c, tag, data))
         except Exception as exc:
             print(f"[GUILD BATTLE] auto-return failed player={char.get('id')}: {exc}")
+    # The round is over: drop its NPCs, timers and scene even if nobody was online.
+    _guild_battle_remove_match_npcs(match_key)
+    with GUILD_BATTLE_SCENE_LOCK:
+        GUILD_BATTLE_SCENES.pop(match_key, None)
 
 
 def _guild_battle_online_players(match_key):
@@ -28205,7 +28627,7 @@ def handle_guild_request(conn, char, msg, body, send_rpc_push, send_rpc_response
                 _guild_log(target_guild, f"{char.get('name', '')} {action}")
                 joined = True
                 if joined_as_member:
-                    save_chars(all_accounts_chars)
+                    schedule_character_db_save(urgent=True)
                 _save_guild_states()
         # ret_guild_join_handler sets PlayerGuild.ServerId whenever tag 0 is
         # present; even guildId=0 is considered valid by Guild.IsGuildValid.
@@ -28235,7 +28657,7 @@ def handle_guild_request(conn, char, msg, body, send_rpc_push, send_rpc_response
                 _guild_set_character(char, None)
                 char['guild_leave_time'] = leave_time
                 _guild_log(guild, f"{char.get('name', '')} left the guild")
-                save_chars(all_accounts_chars)
+                schedule_character_db_save(urgent=True)
                 _save_guild_states()
             send_rpc_push(565, encode_sproto([(0, leave_time), (1, int(guild.get('id', 0)))]))
             send_rpc_push(563, _guild_info_response(char, None))
@@ -28258,7 +28680,7 @@ def handle_guild_request(conn, char, msg, body, send_rpc_push, send_rpc_response
                 if target_char:
                     _guild_set_character(target_char, None)
                 _guild_log(guild, f"{char.get('name', '')} removed {target_char.get('name', '') if target_char else target_id}")
-                save_chars(all_accounts_chars)
+                schedule_character_db_save(urgent=True)
                 _save_guild_states()
             send_rpc_push(563, _guild_info_response(char, guild))
             if target_char and target_id in ALL_CONNECTIONS:
@@ -28309,7 +28731,7 @@ def handle_guild_request(conn, char, msg, body, send_rpc_push, send_rpc_response
                     set_currency_balance(char, 3, get_currency_balance(char, 3) - cost)
                     skills[str(skill_type)] = current_level + 1
                     _guild_log(guild, f"{char.get('name', '')} upgraded guild skill {skill_type}")
-                    save_chars(all_accounts_chars)
+                    schedule_character_db_save(urgent=True)
                     _save_guild_states()
                     success = True
             if success:
@@ -28378,7 +28800,7 @@ def handle_guild_request(conn, char, msg, body, send_rpc_push, send_rpc_response
                         _guild_set_character(target_char, None)
                 if not agree or changed:
                     _guild_log(guild, f"{char.get('name', '')} {'approved' if agree else 'declined'} a guild application")
-                    save_chars(all_accounts_chars)
+                    schedule_character_db_save(urgent=True)
                     _save_guild_states()
             if target_char and target_id in ALL_CONNECTIONS:
                 target_conn = ALL_CONNECTIONS[target_id][0]
@@ -28448,7 +28870,7 @@ def handle_guild_request(conn, char, msg, body, send_rpc_push, send_rpc_response
                     set_currency_balance(char, 3, get_currency_balance(char, 3) + earned)
                     guild['exp'] = int(guild.get('exp', 0)) + max(0, int(cfg.get('exp', 0)))
                     _guild_log(guild, f"{char.get('name', '')} donated to the guild")
-                    save_chars(all_accounts_chars)
+                    schedule_character_db_save(urgent=True)
                     _save_guild_states()
                     success = True
             if success:
@@ -30307,6 +30729,25 @@ def client_handler(conn, addr):
                         f"conn_id={conn_id}"
                     )
                     init_character_fields(picked_char)
+                    if str(picked_char.get('map_id', '')) == '1501':
+                        # Gang Battle is entered only through MSG 286; a login
+                        # straight into it returns the player to the saved map.
+                        gb_map = str(picked_char.get('_guild_battle_return_map') or '101')
+                        if gb_map == '1501' or gb_map not in MAP_CONFIG:
+                            gb_map = '101'
+                        picked_char['map_id'] = gb_map
+                        picked_char['pos'] = list(
+                            picked_char.get('_guild_battle_return_pos')
+                            or default_map_spawn_position(gb_map))
+                        for gb_key in ('_guild_battle_event_start', '_guild_battle_round',
+                                       '_guild_battle_pair_index', '_guild_battle_match_key',
+                                       '_guild_battle_guild_id', '_guild_battle_team_index',
+                                       '_guild_battle_return_map', '_guild_battle_return_pos'):
+                            picked_char.pop(gb_key, None)
+                        try:
+                            picked_char['hp'] = int(get_character_stats(picked_char)['hp_max'])
+                        except Exception:
+                            pass
                     with get_character_transaction_lock(picked_char):
                         expiry_changed, _expiry_updates, _equipped_expired, _weapon_expired = (
                             persist_timed_inventory_expiry(picked_char)
@@ -30795,6 +31236,8 @@ def client_handler(conn, addr):
                         )
                     if mid == '11' and is_current_character_connection(conn, picked_char):
                         spawn_mission_50076_npc(conn, picked_char)
+                    if mid == '1501' and is_current_character_connection(conn, picked_char):
+                        _guild_battle_sync_player(conn, picked_char)
                     if mid == "101":
                         map101_ready_at = time.monotonic()
                         map101_last_move_at = None
@@ -35070,9 +35513,11 @@ def client_handler(conn, addr):
                                     and cur_map in PRISON_NPC_AOI_MAP_IDS):
                                 prison_npc_retarget_on_hit(target_id, picked_char)
                             if (applied_damage > 0
-                                    and cur_map in (SLUM_DISTRICT_MAP_ID, '1501', '408')):
+                                    and cur_map in (SLUM_DISTRICT_MAP_ID, '408')):
                                 slum_npc_retarget_on_hit(
                                     target_id, picked_char, conn)
+                            if applied_damage > 0 and cur_map == '1501':
+                                _guild_battle_npc_retarget(target_id, picked_char)
                             if (applied_damage > 0
                                     and cur_map in GOTHAM_CITY_MAP_IDS
                                     and target_id in GOTHAM_SHARED_NPC_BY_INSTANCE):
@@ -35145,6 +35590,12 @@ def client_handler(conn, addr):
                                         sync_npc_attrs_rpc(
                                             peer_conn, target_id, defender_stats,
                                             max(0, NPC_HP_MAP.get(target_id, 0)))
+                                elif cur_map == '1501':
+                                    for peer_conn, _peer_char in _guild_battle_online_players(
+                                            picked_char.get('_guild_battle_match_key')):
+                                        sync_npc_attrs_rpc(
+                                            peer_conn, target_id, defender_stats,
+                                            max(0, NPC_HP_MAP.get(target_id, 0)))
                                 else:
                                     sync_npc_attrs_rpc(conn, target_id, defender_stats, max(0, NPC_HP_MAP[target_id]))
                             if is_stage_combat and exp_state_hit and exp_state_hit.get('team_id'):
@@ -35170,6 +35621,9 @@ def client_handler(conn, addr):
                                         and target_id in PRISON_NPC_SHARED_BY_INSTANCE):
                                     slot_key = PRISON_NPC_SHARED_BY_INSTANCE[target_id]
                                     peers = prison_npc_visible_connections(slot_key, target_id)
+                                elif cur_map == '1501':
+                                    peers = _guild_battle_online_players(
+                                        picked_char.get('_guild_battle_match_key'))
                                 else:
                                     peers = [
                                         (peer_conn, peer_char)
@@ -35226,6 +35680,10 @@ def client_handler(conn, addr):
                                         if (cur_map in GOTHAM_CITY_MAP_IDS
                                                 and target_id in GOTHAM_SHARED_NPC_BY_INSTANCE):
                                             gotham_broadcast(506, remove_data, map_id=cur_map)
+                                        elif cur_map == '1501':
+                                            _guild_battle_broadcast(
+                                                picked_char.get('_guild_battle_match_key'),
+                                                506, remove_data)
                                         else:
                                             send_rpc_push(506, remove_data)
                                 else:
@@ -39307,18 +39765,20 @@ def client_handler(conn, addr):
                 if picked_char:
                     mail_id = get_val_int(body, 0)
                     operation = get_val_int(body, 1)
-                    print(f"[MAIL] operation={operation} mailId={mail_id}")
+                    print(f"[MAIL] operation={operation} mailId={mail_id} char={picked_char.get('id')} "
+                          f"mails={len(picked_char.get('mails', []))}")
+                    _mail_t0 = time.time()
                     if operation == 0: # read
                         for mi in picked_char.get('mails', []):
                             if numeric_id_matches(mi.get('mailId'), mail_id):
                                 mi['mailState'] = 1
                                 mi['readTime'] = int(time.time())
                                 break
-                        save_chars(all_accounts_chars)
+                        schedule_character_db_save(urgent=True)
                     elif operation == 1: # delete
                         mails = picked_char.get('mails', [])
                         picked_char['mails'] = [m for m in mails if not numeric_id_matches(m.get('mailId'), mail_id)]
-                        save_chars(all_accounts_chars)
+                        schedule_character_db_save(urgent=True)
                         send_rpc_push(532, encode_sproto([(0, mail_id)]))
                     elif operation == 2: # get items
                         with get_character_transaction_lock(picked_char):
@@ -39359,7 +39819,9 @@ def client_handler(conn, addr):
                                     ]))
                     elif operation == 4: # delete all
                         picked_char['mails'] = []
-                        save_chars(all_accounts_chars)
+                        schedule_character_db_save(urgent=True)
+                    print(f"[MAIL DONE] operation={operation} mailId={mail_id} "
+                          f"total_ms={(time.time() - _mail_t0) * 1000:.0f}")
                 if session is not None:
                     ph = encode_sproto([(1, session)]); pf = sproto_pack(ph + encode_sproto([]))
                     conn.sendall(struct.pack(">H", len(pf)) + pf)
