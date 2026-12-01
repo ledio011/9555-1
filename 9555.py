@@ -8451,14 +8451,22 @@ def daily_active_rewards_for_level(drop_key, level):
         level = max(1, min(80, int(level)))
     except (TypeError, ValueError):
         level = 1
-    reward_id = levels.get(level)
-    if not reward_id:
+    def _rows(key, lv):
+        # The APK table only defines rewards up to level 21; reuse the closest lower level.
+        for probe in range(lv, 0, -1):
+            rid = STREET_RACE_REWARD_BY_KEY_LEVEL.get(key, {}).get(probe)
+            rows = SHOW_REWARD_EXPLICIT_COUNT_CONFIG.get(str(rid), []) if rid else []
+            rows = [(str(i), int(q), int(a)) for i, q, a in rows if str(i) and int(a) > 0]
+            if rows:
+                return rows
         return []
-    return [
-        (str(item_id), int(quality), int(amount))
-        for item_id, quality, amount in SHOW_REWARD_EXPLICIT_COUNT_CONFIG.get(str(reward_id), [])
-        if str(item_id) and int(amount) > 0
-    ]
+    rows = _rows(str(drop_key or ''), level)
+    if rows:
+        return rows
+    if str(drop_key) == '_drop_da_4':
+        # Top chest has no data at all: the level's third chest with doubled money.
+        return [(i, q, a * 2 if i == '1001' else a) for i, q, a in _rows('_drop_da_3', level)]
+    return []
 
 def ensure_retrieve_state(char):
     """Keep Retrieve claims daily and carry forward yesterday's activity eligibility."""
