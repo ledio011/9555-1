@@ -22950,6 +22950,9 @@ def claim_client_local_npc_death(picked_char, npcid, x, z):
 
 def validate_arrive_target_report(picked_char, mission_id):
     """Validate the APK's MSG 307 type=4 arrival report against its next waypoint."""
+    # The client triggers the marker within 8 world units, but car position
+    # updates arrive every 0.2 seconds and may already be stale at the trigger.
+    server_report_radius = 2500
     mdata = picked_char.get('active_missions', {}).get(str(mission_id))
     cfg = missions_data.get(str(mission_id), {})
     if not mdata or mdata.get('state') != 1 or cfg.get('logic_type') != 21:
@@ -22967,7 +22970,9 @@ def validate_arrive_target_report(picked_char, mission_id):
     try:
         target_x, target_z = int(point[0]), int(point[1])
         pos = picked_char.get('pos') or []
-        return len(pos) >= 3 and math.hypot(int(pos[0]) - target_x, int(pos[2]) - target_z) <= 850
+        return (len(pos) >= 3
+                and math.hypot(int(pos[0]) - target_x, int(pos[2]) - target_z)
+                <= server_report_radius)
     except (TypeError, ValueError):
         return False
 
