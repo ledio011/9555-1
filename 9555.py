@@ -8443,30 +8443,28 @@ def daily_active_snapshot(char):
     return encode_sproto([(0, active_rows), (1, reward_rows), (2, score)])
 
 def daily_active_rewards_for_level(drop_key, level):
-    """Resolve only the exact character-level reward configured by AdaptData."""
-    levels = STREET_RACE_REWARD_BY_KEY_LEVEL.get(str(drop_key or ''), {})
-    if not levels:
+    """Daily chest payout: Cash, Gold, Spare Parts and Spirit Enhancer, with Cash scaled by level."""
+    chest = {'_drop_da_1': 0, '_drop_da_2': 1, '_drop_da_3': 2, '_drop_da_4': 3}.get(str(drop_key or ''))
+    if chest is None:
         return []
     try:
         level = max(1, min(80, int(level)))
     except (TypeError, ValueError):
         level = 1
-    def _rows(key, lv):
-        # The APK table only defines rewards up to level 21; reuse the closest lower level.
-        for probe in range(lv, 0, -1):
-            rid = STREET_RACE_REWARD_BY_KEY_LEVEL.get(key, {}).get(probe)
-            rows = SHOW_REWARD_EXPLICIT_COUNT_CONFIG.get(str(rid), []) if rid else []
-            rows = [(str(i), int(q), int(a)) for i, q, a in rows if str(i) and int(a) > 0]
-            if rows:
-                return rows
+    # The exported tables only hold weapon-tier packs, so Cash follows the per-level _drop_bc curve.
+    base = 0
+    rid = STREET_RACE_REWARD_BY_KEY_LEVEL.get('_drop_bc', {}).get(level)
+    for item_id, _quality, amount in SHOW_REWARD_EXPLICIT_COUNT_CONFIG.get(str(rid), []):
+        if str(item_id) == '2001':
+            base = int(amount)
+    if base <= 0:
         return []
-    rows = _rows(str(drop_key or ''), level)
-    if rows:
-        return rows
-    if str(drop_key) == '_drop_da_4':
-        # Top chest has no data at all: the level's third chest with doubled money.
-        return [(i, q, a * 2 if i == '1001' else a) for i, q, a in _rows('_drop_da_3', level)]
-    return []
+    return [
+        ('1001', 0, base * (5, 10, 20, 30)[chest]),
+        ('1002', 0, (5, 10, 20, 30)[chest]),
+        ('3001', 0, (50, 100, 200, 300)[chest]),
+        ('4001', 0, (5, 10, 20, 40)[chest]),
+    ]
 
 def ensure_retrieve_state(char):
     """Keep Retrieve claims daily and carry forward yesterday's activity eligibility."""
