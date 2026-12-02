@@ -101,7 +101,7 @@ CHAR_DB = persistent_state_path("characters_final.json")
 BAK_DB = persistent_state_path("characters_final.json.bak")
 TMP_DB = CHAR_DB + ".tmp"
 RESOURCE_ROOT = os.path.join(SCRIPT_DIR, "assets")
-RESOURCE_DATA_VERSION = 223  # bump whenever files in the resource folder change so phones re-check
+RESOURCE_DATA_VERSION = 224  # bump whenever files in the resource folder change so phones re-check
 RESOURCE_FOLDER = "RES_205"  # folder under assets/ that holds the updater files for every version
 server_session_counter = 8000
 GLOBAL_INST_COUNTER = 3000000
@@ -1159,6 +1159,7 @@ try:
                         "show_price": int(parts[3]) if parts[3].strip().isdigit() else 0,
                         "special": parts[9].strip() if len(parts) > 9 else "",
                         "buy_count": int(parts[10]) if len(parts) > 10 and parts[10].strip().lstrip('-').isdigit() else -1,
+                        "dollor": parts[8].strip() if len(parts) > 8 else "",
                     }
                 except (IndexError, TypeError, ValueError):
                     continue
@@ -1194,6 +1195,7 @@ try:
                         "price_type": int(parts[45]) if parts[45].strip().isdigit() else -1,
                         "price": int(parts[46]) if parts[46].strip().isdigit() else 0,
                         "product_id": parts[47].strip(),
+                        "dollor": parts[48].strip(),
                         "level_min": int(parts[51]) if parts[51].strip().isdigit() else 0,
                         "level_max": int(parts[52]) if parts[52].strip().isdigit() else 80,
                         "time_list": parts[56].strip() if len(parts) > 56 else "",
@@ -1210,6 +1212,14 @@ try:
                 MONTHLY_CARD_DATA[parts[1].strip()] = {
                     "id": parts[1].strip(),
                     "product_id": parts[17].strip(),
+                    "dollor": parts[18].strip() if len(parts) > 18 else "",
+                    "rewards": [
+                        (parts[index].strip(),
+                         int(parts[index + 2]) if parts[index + 2].strip().isdigit() else 3,
+                         int(parts[index + 1]) if parts[index + 1].strip().isdigit() else 0)
+                        for index in range(2, 17, 3)
+                        if parts[index].strip() and parts[index + 1].strip().isdigit()
+                    ],
                 }
     daily_buy_path = os.path.join(text_asset_root, "DailyBuyData")
     if os.path.exists(daily_buy_path):
@@ -23693,6 +23703,10 @@ def serve_resource_http(conn, initial_data):
         normalized = os.path.normpath(relative_path).replace("\\", "/")
         if _serve_login_status_http(conn, parts[0], normalized, request):
             return
+        if normalized == "shop" or normalized.startswith("shop/"):
+            query = urllib.parse.parse_qs(parts[1].split("?", 1)[1]) if "?" in parts[1] else {}
+            _serve_shop_http(conn, parts[0], normalized, query)
+            return
         if normalized == "RES_-001" or normalized.startswith("RES_-001/"):
             normalized = f"RES_{RESOURCE_DATA_VERSION}{normalized[len('RES_-001'):]}"
         # every versioned request (RES_206/...) is served from the single RESOURCE_FOLDER
@@ -29931,14 +29945,43 @@ def handle_big_sale_purchase(conn, char, body, send_rpc_push, send_rpc_response,
     if session is not None:
         send_rpc_response(session)
 
-def monthly_card_state_payload():
-    """Return the configured card as not purchased; payment fulfillment is separate."""
+def monthly_card_state_payload(char=None):
+    """vip {id, count = days left, state: -1 not bought, 0 today's reward ready, 1 claimed today}."""
     if not MONTHLY_CARD_DATA:
         return encode_sproto([])
     card_id = sorted(MONTHLY_CARD_DATA)[0]
+    card = (char or {}).get('monthly_card') or {}
+    days = max(0, int(card.get('days', 0) or 0))
+    if days <= 0:
+        state = -1
+    elif str(card.get('last_claim', '')) == str(current_daily_stamp()):
+        state = 1
+    else:
+        state = 0
     return encode_sproto([
-        (0, encode_sproto([(0, card_id), (1, 0), (2, -1)]))
+        (0, encode_sproto([(0, card_id), (1, days), (2, state)]))
     ])
+
+
+def claim_monthly_card_reward(char, conn, send_rpc_push):
+    """Give today's Monthly Card reward once per daily reset while days remain."""
+    if not MONTHLY_CARD_DATA or not char:
+        return False
+    row = MONTHLY_CARD_DATA[sorted(MONTHLY_CARD_DATA)[0]]
+    with get_character_transaction_lock(char):
+        card = char.setdefault('monthly_card', {})
+        days = max(0, int(card.get('days', 0) or 0))
+        stamp = str(current_daily_stamp())
+        if days <= 0 or str(card.get('last_claim', '')) == stamp:
+            return False
+        card['days'] = days - 1
+        card['last_claim'] = stamp
+    rewards = [(item_id, quality, amount) for item_id, quality, amount in row.get('rewards', []) if amount > 0]
+    if rewards:
+        grant_item_rewards(char, rewards, conn, send_rpc_push)
+    schedule_character_db_save(urgent=True)
+    print(f"[MONTHLY CARD] char={char.get('id')} claimed, days left={char['monthly_card']['days']}")
+    return True
 
 def _recharge_rows_for(char):
     """One Recharge pack per price tier: the 'first recharge x2' row until this character has bought
@@ -29973,15 +30016,290 @@ def handle_shop_offer_request(conn, char, msg, send_rpc_push, send_rpc_response,
         payload = big_sale_state_payload(char)
     elif msg == 299:
         push_tag = 678
-        payload = monthly_card_state_payload()
+        payload = monthly_card_state_payload(char)
     elif msg == 300:
         push_tag = 679
-        payload = monthly_card_state_payload()
+        claim_monthly_card_reward(char, conn, send_rpc_push)
+        payload = monthly_card_state_payload(char)
     else:
         if session is not None:
             send_rpc_response(session)
         return
     _send_tab_reply(send_rpc_push, send_rpc_response, session, push_tag, payload)
+
+# ===================== PAYPAL SHOP (real-money packs) =====================
+# The game opens  <SHOP_PUBLIC_URL>/shop/buy?p=<product id>&c=<character id>  in the browser.
+# The server prices the product itself from the game tables, creates a PayPal order and sends the
+# player to PayPal. PayPal returns to /shop/done; only then is the payment captured (charged),
+# checked (amount + currency) and the reward mailed to the character. Every order is recorded in
+# shop_orders.json so it can never be delivered twice.
+# Railway variables: PAYPAL_CLIENT_ID, PAYPAL_SECRET, PAYPAL_MODE (sandbox | live), optional SHOP_PUBLIC_URL.
+PAYPAL_CLIENT_ID = os.environ.get('PAYPAL_CLIENT_ID', '').strip()
+PAYPAL_SECRET = os.environ.get('PAYPAL_SECRET', '').strip()
+PAYPAL_MODE = os.environ.get('PAYPAL_MODE', 'sandbox').strip().lower()
+PAYPAL_API = 'https://api-m.paypal.com' if PAYPAL_MODE == 'live' else 'https://api-m.sandbox.paypal.com'
+SHOP_PUBLIC_URL = os.environ.get('SHOP_PUBLIC_URL', 'https://9555-1-production.up.railway.app').strip().rstrip('/')
+SHOP_CURRENCY = 'EUR'
+SHOP_BRAND = 'Auto Theft Revival'
+SHOP_ORDERS_PATH = persistent_state_path('shop_orders.json')
+SHOP_LOCK = threading.RLock()
+MONTHLY_CARD_DAYS = 30
+_PAYPAL_TOKEN = {'value': '', 'expires': 0.0}
+
+
+def _shop_load_orders():
+    try:
+        with open(SHOP_ORDERS_PATH, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+SHOP_ORDERS = _shop_load_orders()
+
+
+def _shop_save_orders():
+    tmp = SHOP_ORDERS_PATH + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(SHOP_ORDERS, f)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, SHOP_ORDERS_PATH)
+    except OSError as e:
+        print(f"[SHOP] failed to save orders: {e}")
+
+
+def _paypal_call(method, path, body=None, auth_basic=False):
+    url = PAYPAL_API + path
+    headers = {'Accept': 'application/json'}
+    if auth_basic:
+        cred = base64.b64encode(f"{PAYPAL_CLIENT_ID}:{PAYPAL_SECRET}".encode()).decode()
+        headers['Authorization'] = 'Basic ' + cred
+        data = urllib.parse.urlencode(body or {}).encode()
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
+    else:
+        headers['Authorization'] = 'Bearer ' + _paypal_access_token()
+        headers['Content-Type'] = 'application/json'
+        data = json.dumps(body).encode() if body is not None else (b'{}' if method == 'POST' else None)
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            return resp.status, json.loads(resp.read().decode() or '{}')
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.loads(e.read().decode() or '{}')
+        except ValueError:
+            payload = {}
+        return e.code, payload
+
+
+def _paypal_access_token():
+    if _PAYPAL_TOKEN['value'] and time.time() < _PAYPAL_TOKEN['expires'] - 60:
+        return _PAYPAL_TOKEN['value']
+    status, data = _paypal_call('POST', '/v1/oauth2/token', {'grant_type': 'client_credentials'}, auth_basic=True)
+    if status != 200 or not data.get('access_token'):
+        raise RuntimeError(f"PayPal login failed ({status})")
+    _PAYPAL_TOKEN['value'] = data['access_token']
+    _PAYPAL_TOKEN['expires'] = time.time() + int(data.get('expires_in', 3000))
+    return _PAYPAL_TOKEN['value']
+
+
+def _shop_money(value):
+    try:
+        cents = int(round(float(str(value).replace(',', '.')) * 100))
+    except (TypeError, ValueError):
+        return None
+    return None if cents <= 0 else f"{cents // 100}.{cents % 100:02d}"
+
+
+def shop_product(product_id):
+    """What a product id sells and for how much (EUR), from the game tables."""
+    pid = str(product_id or '').strip()
+    row = PURCHASE_DATA.get(pid)
+    if row and row.get('type') == 4:
+        price = _shop_money(row.get('dollor'))
+        if price:
+            base = row.get('special') or pid
+            first = row.get('buy_count') == 1 and bool(row.get('special'))
+            normal = PURCHASE_DATA.get(base) if first else row
+            diamonds = int((normal or row).get('price', 0) or 0)
+            return {'kind': 'recharge', 'pid': pid, 'price': price, 'base': base, 'first': first,
+                    'diamonds': diamonds, 'first_diamonds': int(row.get('price', 0) or 0),
+                    'name': f"{diamonds} Diamonds"}
+    for package_id, pack in BIG_PACKAGE_DATA.items():
+        if pack.get('product_id') == pid and pack.get('sell_type') == 2:
+            price = _shop_money(pack.get('dollor'))
+            if price:
+                return {'kind': 'bigsale', 'pid': pid, 'price': price, 'package_id': package_id,
+                        'name': 'Big Sale Pack'}
+    for card_id, card in MONTHLY_CARD_DATA.items():
+        if card.get('product_id') == pid:
+            price = _shop_money(card.get('dollor'))
+            if price:
+                return {'kind': 'monthly', 'pid': pid, 'price': price, 'card_id': card_id,
+                        'name': f"Monthly Card ({MONTHLY_CARD_DAYS} days)"}
+    return None
+
+
+def _shop_mail(char, title, context, rewards):
+    merged = {}                                    # the mail keys its items by item id
+    for item_id, quality, amount in rewards:
+        item_id = str(item_id)
+        if int(amount) <= 0 or item_id not in ITEM_CONFIG:
+            continue
+        entry = merged.setdefault(item_id, {'itemId': item_id, 'count': 0, 'quality': int(quality), 'count2': 0})
+        entry['count'] += int(amount)
+    items = list(merged.values())
+    if not items:
+        return False
+    now = int(time.time())
+    mail = {'mailId': next_mail_id(), 'sendertype': 0, 'title': title, 'senderTime': now,
+            'receiveId': int(char.get('id', 0) or 0), 'readTime': 0, 'context': context,
+            'mailState': 0, 'sortTime': now, 'items': items, 'expireday': 30}
+    with get_character_transaction_lock(char):
+        char.setdefault('mails', []).append(mail)
+    send_push_to_char(int(char.get('id', 0) or 0), 531, build_mail_update(mail))
+    return True
+
+
+def shop_fulfil(char, product, order_id):
+    """Deliver a paid product to the character. Called once per captured order."""
+    kind = product['kind']
+    if kind == 'recharge':
+        with get_character_transaction_lock(char):
+            done = char.setdefault('recharge_first_done', [])
+            first = product['first'] and product['base'] not in done
+            if product['base'] not in done:
+                done.append(product['base'])
+        diamonds = product['first_diamonds'] if first else product['diamonds']
+        note = ' (first recharge x2)' if first else ''
+        _shop_mail(char, 'Recharge', f"Thank you for your purchase! {diamonds} diamonds{note}. Order {order_id}.",
+                   [('1003', 3, diamonds)])
+        detail = f"{diamonds} diamonds"
+    elif kind == 'bigsale':
+        row = BIG_PACKAGE_DATA.get(product['package_id'], {})
+        rewards = _big_sale_rewards(row, char.get('prof', 0))
+        with get_character_transaction_lock(char):
+            purchases = char.setdefault('big_sale_purchases', {})
+            record = purchases.get(product['package_id'], {})
+            if not isinstance(record, dict):
+                record = {'count': int(record or 0)}
+            record['count'] = int(record.get('count', 0) or 0) + 1
+            purchases[product['package_id']] = record
+        _shop_mail(char, 'Big Sale', f"Thank you for your purchase! Your Big Sale pack. Order {order_id}.", rewards)
+        send_push_to_char(int(char.get('id', 0) or 0), 656, big_sale_state_payload(char))
+        detail = f"big sale {product['package_id']}"
+    else:
+        with get_character_transaction_lock(char):
+            card = char.setdefault('monthly_card', {})
+            card['days'] = max(0, int(card.get('days', 0) or 0)) + MONTHLY_CARD_DAYS
+            card['bought_at'] = int(time.time())
+        send_push_to_char(int(char.get('id', 0) or 0), 678, monthly_card_state_payload(char))
+        detail = f"monthly card +{MONTHLY_CARD_DAYS} days"
+    with get_character_transaction_lock(char):
+        char['shop_spent_cents'] = int(char.get('shop_spent_cents', 0) or 0) + int(product['price'].replace('.', ''))
+    schedule_character_db_save(urgent=True)
+    print(f"[SHOP] delivered order={order_id} char={char.get('id')} {product['pid']} -> {detail}")
+    return detail
+
+
+def _shop_page(conn, title, message, ok=True, status='200 OK', location=None):
+    if location:
+        conn.sendall(f"HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+        return
+    color = '#ffd76e' if ok else '#ff8a7a'
+    html = ("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{SHOP_BRAND}</title><style>body{{margin:0;background:#0f1622;color:#e8edf5;font-family:Arial,sans-serif;"
+            "display:flex;min-height:100vh;align-items:center;justify-content:center}}.c{{max-width:420px;margin:24px;padding:28px;"
+            "border-radius:16px;background:#18233a;border:2px solid #2c3b5c;text-align:center}}h1{{font-size:22px;color:" + color + "}}"
+            "p{{line-height:1.5}}</style></head><body><div class='c'>"
+            f"<h1>{title}</h1><p>{message}</p><p style='opacity:.6;font-size:13px'>You can close this page and go back to the game.</p>"
+            "</div></body></html>").encode('utf-8')
+    conn.sendall(f"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n"
+                 f"Content-Length: {len(html)}\r\nConnection: close\r\n\r\n".encode() + html)
+
+
+def _serve_shop_http(conn, method, normalized, query):
+    q = lambda k: (query.get(k) or [''])[0].strip()
+    try:
+        if not PAYPAL_CLIENT_ID or not PAYPAL_SECRET:
+            return _shop_page(conn, 'Shop closed', 'The shop is not configured yet.', ok=False)
+        if normalized == 'shop/buy':
+            pid, cid = q('p'), q('c')
+            product = shop_product(pid)
+            char = _guild_char_by_id(cid) if cid.isdigit() else None
+            if not product or not char:
+                return _shop_page(conn, 'Not available', 'This item or character could not be found.', ok=False, status='404 Not Found')
+            body = {
+                'intent': 'CAPTURE',
+                'purchase_units': [{
+                    'reference_id': product['pid'][:250],
+                    'custom_id': f"{cid}|{product['pid']}"[:127],
+                    'description': f"{product['name']} - {char.get('name', '')}"[:127],
+                    'amount': {'currency_code': SHOP_CURRENCY, 'value': product['price']},
+                }],
+                'application_context': {
+                    'brand_name': SHOP_BRAND, 'user_action': 'PAY_NOW', 'shipping_preference': 'NO_SHIPPING',
+                    'return_url': SHOP_PUBLIC_URL + '/shop/done', 'cancel_url': SHOP_PUBLIC_URL + '/shop/cancel',
+                },
+            }
+            status, data = _paypal_call('POST', '/v2/checkout/orders', body)
+            link = next((l.get('href') for l in data.get('links', []) if l.get('rel') in ('approve', 'payer-action')), None)
+            if status not in (200, 201) or not data.get('id') or not link:
+                print(f"[SHOP] create order failed {status}: {str(data)[:300]}")
+                return _shop_page(conn, 'Payment error', 'PayPal could not start the payment. Please try again later.', ok=False)
+            with SHOP_LOCK:
+                SHOP_ORDERS[data['id']] = {'char': int(cid), 'pid': product['pid'], 'price': product['price'],
+                                          'status': 'created', 'time': int(time.time())}
+                _shop_save_orders()
+            print(f"[SHOP] order {data['id']} created char={cid} {product['pid']} {product['price']} {SHOP_CURRENCY}")
+            return _shop_page(conn, '', '', location=link)
+        if normalized == 'shop/done':
+            order_id = q('token')
+            with SHOP_LOCK:
+                record = SHOP_ORDERS.get(order_id)
+                if not record:
+                    return _shop_page(conn, 'Unknown order', 'This payment was not started from the game.', ok=False, status='404 Not Found')
+                if record.get('status') == 'delivered':
+                    return _shop_page(conn, 'Already delivered', 'This purchase was already sent to your in-game mailbox.')
+                status, data = _paypal_call('POST', f'/v2/checkout/orders/{order_id}/capture')
+                if status not in (200, 201):
+                    issue = ((data.get('details') or [{}])[0] or {}).get('issue', '')
+                    if issue == 'ORDER_ALREADY_CAPTURED':
+                        status, data = _paypal_call('GET', f'/v2/checkout/orders/{order_id}')
+                    else:
+                        print(f"[SHOP] capture failed {order_id} {status}: {str(data)[:300]}")
+                        return _shop_page(conn, 'Payment not completed', 'The payment was not completed. You were not charged.', ok=False)
+                capture = (((data.get('purchase_units') or [{}])[0].get('payments') or {}).get('captures') or [{}])[0]
+                amount = capture.get('amount') or {}
+                if (data.get('status') != 'COMPLETED' or capture.get('status') != 'COMPLETED'
+                        or amount.get('currency_code') != SHOP_CURRENCY or _shop_money(amount.get('value')) != record['price']):
+                    record['status'] = 'mismatch'; _shop_save_orders()
+                    print(f"[SHOP] order {order_id} not delivered: status={data.get('status')} capture={capture.get('status')} amount={amount}")
+                    return _shop_page(conn, 'Payment pending', 'Your payment is not complete yet. If you were charged, contact support with this order: ' + order_id, ok=False)
+                char = _guild_char_by_id(record['char'])
+                product = shop_product(record['pid'])
+                if not char or not product:
+                    record['status'] = 'paid_undelivered'; _shop_save_orders()
+                    return _shop_page(conn, 'Paid - delivery pending', 'Your payment was received. Contact support with this order: ' + order_id, ok=False)
+                detail = shop_fulfil(char, product, order_id)
+                record.update(status='delivered', capture_id=capture.get('id', ''), delivered=int(time.time()), detail=detail)
+                _shop_save_orders()
+            msg = ('Your Monthly Card is active. Claim your daily reward in the Monthly Card page.'
+                   if product['kind'] == 'monthly' else 'Your items were sent to your in-game mailbox.')
+            return _shop_page(conn, 'Payment complete!', msg)
+        if normalized == 'shop/cancel':
+            return _shop_page(conn, 'Payment cancelled', 'You were not charged.', ok=False)
+        return _shop_page(conn, 'Not found', '', ok=False, status='404 Not Found')
+    except Exception as e:
+        print(f"[SHOP] error {normalized}: {e}")
+        traceback.print_exc()
+        try:
+            _shop_page(conn, 'Shop error', 'Something went wrong. You were not charged unless PayPal confirmed it.', ok=False, status='500 Internal Server Error')
+        except Exception:
+            pass
+
 
 # ===================== LUCKY SPIN (DEATH event) =====================
 # Client tags (Updated.4 LuckySpin.dll): 900 = request {0: op, 1: arg}, 901 = push {0: text}.
