@@ -101,7 +101,7 @@ CHAR_DB = persistent_state_path("characters_final.json")
 BAK_DB = persistent_state_path("characters_final.json.bak")
 TMP_DB = CHAR_DB + ".tmp"
 RESOURCE_ROOT = os.path.join(SCRIPT_DIR, "assets")
-RESOURCE_DATA_VERSION = 222  # bump whenever files in the resource folder change so phones re-check
+RESOURCE_DATA_VERSION = 223  # bump whenever files in the resource folder change so phones re-check
 RESOURCE_FOLDER = "RES_205"  # folder under assets/ that holds the updater files for every version
 server_session_counter = 8000
 GLOBAL_INST_COUNTER = 3000000
@@ -1156,6 +1156,9 @@ try:
                         "key": parts[6].strip() if len(parts) > 6 else "",
                         "price_type": int(parts[4]) if parts[4].strip().isdigit() else -1,
                         "price": int(parts[2]) if parts[2].strip().isdigit() else 0,
+                        "show_price": int(parts[3]) if parts[3].strip().isdigit() else 0,
+                        "special": parts[9].strip() if len(parts) > 9 else "",
+                        "buy_count": int(parts[10]) if len(parts) > 10 and parts[10].strip().lstrip('-').isdigit() else -1,
                     }
                 except (IndexError, TypeError, ValueError):
                     continue
@@ -29714,10 +29717,7 @@ def handle_shop_request(conn, char, msg, body, send_rpc_push, send_rpc_response,
         # Type 2 has no exported catalog. Type 4 is populated from PurchaseData
         # below because the client resolves those shop_item IDs as product IDs.
         if shop_type == 4:
-            rows = [row for row in PURCHASE_DATA.values() if row.get('type') == 4]
-            rows.sort(key=lambda row: (
-                len(row.get('key', '')), row.get('key', ''), row['product_id']
-            ))
+            rows = _recharge_rows_for(char)
         elif shop_type in (0, 1):
             rows = [row for row in SHOP_DATA.get(shop_type, {}).values()
                     if _shop_row_available_for_character(char, row, class_filter)]
@@ -29939,6 +29939,29 @@ def monthly_card_state_payload():
     return encode_sproto([
         (0, encode_sproto([(0, card_id), (1, 0), (2, -1)]))
     ])
+
+def _recharge_rows_for(char):
+    """One Recharge pack per price tier: the 'first recharge x2' row until this character has bought
+    that tier once (char['recharge_first_done']), the normal row after that."""
+    done = set(str(x) for x in (char or {}).get('recharge_first_done', []) or [])
+    tiers = {}
+    for row in PURCHASE_DATA.values():
+        if row.get('type') != 4:
+            continue
+        base = row.get('special') or row['product_id']
+        is_first = row.get('buy_count') == 1 and bool(row.get('special'))
+        slot = tiers.setdefault(base, {})
+        slot['first' if is_first else 'normal'] = row
+    rows = []
+    for base, slot in tiers.items():
+        pick = slot.get('normal') if base in done else (slot.get('first') or slot.get('normal'))
+        if pick is None:
+            pick = slot.get('first')
+        if pick is not None:
+            rows.append(pick)
+    rows.sort(key=lambda row: (len(row.get('key', '')), row.get('key', ''), row['product_id']))
+    return rows
+
 
 def handle_shop_offer_request(conn, char, msg, send_rpc_push, send_rpc_response, session):
     if not char or not is_current_character_connection(conn, char):
