@@ -3530,6 +3530,30 @@ def _serializable_character_data(value, seen=None):
         marker = id(value)
         if marker in seen:
             return None
+        if (seen and 'id' in value
+                and ('equip_inventory' in value or 'equipped_equip' in value)):
+            # A character: copy it under its transaction lock so a save that runs
+            # during an equip swap never records an item in both the bag and the
+            # equipped pack (that became a real duplicate after a restart). The
+            # timeout avoids a lock-order wait with handlers that save while
+            # holding another character's lock.
+            char_lock = get_character_transaction_lock(value)
+            locked = char_lock.acquire(timeout=2.0)
+            try:
+                seen.add(marker)
+                result = {
+                    key: _serializable_character_data(item, seen)
+                    for key, item in list(value.items())
+                    if key not in (
+                            'exp_stage_state', 'equipment_stage_state', 'equipment_team_id',
+                            '_last_pos_save')
+                       and not isinstance(item, threading.Timer)
+                }
+                seen.remove(marker)
+            finally:
+                if locked:
+                    char_lock.release()
+            return result
         seen.add(marker)
         result = {
             key: _serializable_character_data(item, seen)
@@ -17069,6 +17093,8 @@ def ensure_backpack_state(picked_char):
     output = {key: [] for key in raw}
     next_index = 10000
     seen_ids = set()
+    seen_records = {}
+    duplicate_records_dropped = False
     for source_bucket in ('equipped_equip', 'equipped_badges', 'equipped_fashion',
                           'inventory', 'equip_inventory', 'badge_inventory', 'fashion_inventory'):
         for item in raw[source_bucket]:
@@ -17077,9 +17103,19 @@ def ensure_backpack_state(picked_char):
                 continue
             index_id = int(item['index_id'])
             if index_id in seen_ids:
+                earlier = seen_records.get(index_id)
+                if earlier is item or earlier == item:
+                    # The same record saved in two lists (a save taken mid-swap):
+                    # keep the first one (equipped packs are read first) instead
+                    # of renumbering it into a second copy.
+                    print(f"[BACKPACK] dropped duplicate record player={picked_char.get('id')} "
+                          f"index={index_id} item={item.get('id')} from={source_bucket}")
+                    duplicate_records_dropped = True
+                    continue
                 item['index_id'] = index_id = next_index
                 next_index += 1
             seen_ids.add(index_id)
+            seen_records[index_id] = item
             if source_bucket in ('equipped_equip', 'equipped_badges', 'equipped_fashion'):
                 equipped_bucket = equipped_bucket_for_item(item)
                 if equipped_bucket:
@@ -17105,6 +17141,8 @@ def ensure_backpack_state(picked_char):
 
     _collapse_equipped_slot_duplicates(output)
     _apply_backpack_lists_in_place(picked_char, output)
+    if duplicate_records_dropped:
+        schedule_character_db_save()
     # Retire aliases after migration so a later unequip cannot be undone by an
     # old duplicate field on the next login.
     for legacy_key in legacy_keys_to_remove:
