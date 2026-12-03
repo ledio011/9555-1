@@ -30532,7 +30532,7 @@ def shop_fulfil(char, product, order_id):
         detail = 'investment plan'
     elif kind == 'pack':
         row = BIG_PACKAGE_DATA.get(product['package_id'], {})
-        rewards = _big_sale_rewards(row, char.get('prof', 0))
+        rewards = shop_pack_rewards(product['package_id'], row, char.get('prof', 0))
         with get_character_transaction_lock(char):
             purchases = char.setdefault('big_pack_purchases', {})
             purchases[product['package_id']] = int(purchases.get(product['package_id'], 0) or 0) + 1
@@ -30570,6 +30570,24 @@ SHOP_PACK_NAMES = {'1': 'Glory Quarterback Pack', '4': 'Power Pack', '3': 'Chris
 SHOP_PACK_PRICES = {'1': '6.50', '4': '3.99'}
 # Never shown in the BigSales popup (7 = Sales 14.99, same items as the Christmas pack).
 SHOP_HIDDEN_PACKS = {'7'}
+# Christmas pack (3) = the Christmas outfit (weapon, coat, pants, Reindeer Tire) + 100 diamonds.
+# The BigPackageData row still lists the LV3 outfit, so the rewards are set here (and in the XMAS APK).
+SHOP_PACK_REWARDS = {
+    '3': {
+        profession: [(f"{base + n}", 3, 1) for n in (2, 3, 4, 1)] + [('1003', 3, 100)]
+        for profession, base in ((0, 40350), (1, 41350), (2, 42350))
+    },
+}
+
+
+def shop_pack_rewards(package_id, row, profession):
+    override = SHOP_PACK_REWARDS.get(str(package_id))
+    if override is not None:
+        try:
+            return list(override.get(int(profession), []))
+        except (TypeError, ValueError):
+            return []
+    return _big_sale_rewards(row, profession)
 # The XMAS test APK proves itself with this key (Railway variable SHOP_TEST_KEY). That connection
 # buys directly, without PayPal. Empty = test buying is off.
 SHOP_TEST_KEY = os.environ.get('SHOP_TEST_KEY', '').strip()
