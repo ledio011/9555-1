@@ -5473,6 +5473,10 @@ def update_exp_authoritative_position(char, state, requested_pos):
     timestamps[char_id] = now
     return tracked
 
+# Accept a repeat on one monster after 60% of the skill cooldown (network jitter).
+EXP_HIT_COOLDOWN_TOLERANCE = 0.6
+
+
 def validate_exp_skill_hit(char, state, target_id, skill_id, requested_effinfo_id,
                            effects_in_batch, targets_in_batch):
     """Validate an EXP skill/effect, range, and replay window from server state."""
@@ -5541,24 +5545,29 @@ def validate_exp_skill_hit(char, state, target_id, skill_id, requested_effinfo_i
         print(f"[EXP HIT] rejected out-of-range target={target_id} skill={skill_id}")
         return None
 
-    cooldown_s = max(0.05, int(skill_cfg.get('cooldown_ms', 0)) / 1000.0)
+    # A replay is the same effect landing on the SAME monster again too soon.
+    # The APK sends AoE hits as one MSG 111 per monster and the network bunches
+    # combo swings (101/102/103 have a 1.0 s cooldown), so keying by effect
+    # alone rejected real hits. Each rejection removed and re-created the
+    # monster (506/509), making EXP/Equipment monsters vanish and pop back.
+    cooldown_s = (max(0.05, int(skill_cfg.get('cooldown_ms', 0)) / 1000.0)
+                  * EXP_HIT_COOLDOWN_TOLERANCE)
     hit_lock = state.setdefault('_hit_lock', threading.RLock())
     with hit_lock:
         hit_cooldowns = state.setdefault('_hit_cooldowns', {})
-        cooldown_key = (int(char.get('id', 0)), skill_id, effinfo_id)
-        batch_target_key = (cooldown_key, int(target_id))
-        if batch_target_key in targets_in_batch:
+        cooldown_key = (int(char.get('id', 0)), skill_id, effinfo_id, int(target_id))
+        if cooldown_key in targets_in_batch:
             print(f"[EXP HIT] rejected duplicate batch target={target_id} skill={skill_id} effect={effinfo_id}")
             return None
-        targets_in_batch.add(batch_target_key)
-        if cooldown_key not in effects_in_batch:
-            now_mono = time.monotonic()
-            last_hit = hit_cooldowns.get(cooldown_key)
-            if last_hit is not None and now_mono - last_hit < cooldown_s:
-                print(f"[EXP HIT] rejected cooldown replay skill={skill_id} effect={effinfo_id}")
-                return None
-            hit_cooldowns[cooldown_key] = now_mono
-            effects_in_batch.add(cooldown_key)
+        targets_in_batch.add(cooldown_key)
+        now_mono = time.monotonic()
+        last_hit = hit_cooldowns.get(cooldown_key)
+        if last_hit is not None and now_mono - last_hit < cooldown_s:
+            print(f"[EXP HIT] rejected cooldown replay skill={skill_id} effect={effinfo_id} "
+                  f"target={target_id} gap={now_mono - last_hit:.2f}s")
+            return None
+        hit_cooldowns[cooldown_key] = now_mono
+        effects_in_batch.add(cooldown_key[:3])
         if len(hit_cooldowns) > 2048:
             now_mono = time.monotonic()
             state['_hit_cooldowns'] = {
