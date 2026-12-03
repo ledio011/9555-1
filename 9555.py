@@ -30497,7 +30497,8 @@ XMAS_GIFT_CONFIG = {
     'start': 1798156800,           # 2026-12-25 00:00 UTC: the plaza and the gift appear for everyone
     'end': 1799107200,             # 2027-01-05 00:00 UTC: the plaza goes, the cafe returns, no more gifts
     'map_id': '109',               # Gotham City
-    'daily': True,                 # one gift per day, resets with the shop (03:00 UTC)
+    'daily': True,                 # one gift, then 24 h cooldown from the moment the player opened it
+    'cooldown': 24 * 3600,
     # TESTING: these character names can open the gift before 25 Dec (still once per day).
     # Remove the names when testing is done.
     'test_names': [],
@@ -30524,9 +30525,19 @@ def _xmas_gift_next_reset(now=None):
     return (day + 1) * 86400 + 3 * 3600
 
 
+def _xmas_gift_last_open(char):
+    try:
+        return int(char.get('xmas_gift_time', 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _xmas_gift_next(char):
-    """Epoch when the gift is available again: the next daily reset (03:00 UTC, with the shop)."""
-    return _xmas_gift_next_reset()
+    """Epoch when this player may open the gift again: 24 h after their last open."""
+    last = _xmas_gift_last_open(char)
+    if last <= 0:
+        return 0
+    return last + int(XMAS_GIFT_CONFIG.get('cooldown', 24 * 3600))
 
 
 def _xmas_gift_ready(char):
@@ -30536,7 +30547,7 @@ def _xmas_gift_ready(char):
         return False
     if not XMAS_GIFT_CONFIG.get('daily', True):
         return True
-    return str(char.get('xmas_gift_stamp', '')) != str(current_daily_stamp())
+    return int(time.time()) >= _xmas_gift_next(char)
 
 
 def _xmas_gift_roll(char):
@@ -30570,7 +30581,7 @@ def handle_xmas_gift(picked_char, arg, conn, send_rpc_push, conn_id=None):
     with get_character_transaction_lock(picked_char):
         if not _xmas_gift_ready(picked_char):
             over = int(time.time()) >= int(XMAS_GIFT_CONFIG.get('end', 0) or 0) > 0
-            msg = 'msg=The Christmas event has ended.' if over else 'msg=You already opened today\'s Christmas gift.'
+            msg = 'msg=The Christmas event has ended.' if over else 'msg=You already opened your Christmas gift. Come back when the countdown ends.'
             _lucky_spin_push(send_rpc_push, ['xmas', 'op=open', 'ok=0', msg] + state_lines()[2:])
             return
         item_id, amount, name = _xmas_gift_roll(picked_char)
