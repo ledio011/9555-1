@@ -22185,6 +22185,10 @@ def migrate_class_armor_tokens(char):
     return changed
 
 
+FRIEND_ADD_PANEL_ROWS = 4      # rows the Add Friend panel shows above its Change button
+FRIEND_ADD_LAST_SHOWN = {}     # char id -> ids shown by the last Change (runtime only)
+
+
 def grant_item_rewards(picked_char, rewards_list, conn=None, send_rpc_push=None, save=True):
     """Grants EXP, Cash, and Inventory items, handles level-ups, and syncs attributes.
 
@@ -41306,11 +41310,22 @@ def client_handler(conn, addr):
             elif msg == 159: # req_random_online_character_list
                 # Client sends no body data; return random online characters
                 if picked_char:
-                    online_chars = get_online_characters()
-                    friend_list = []
-                    for oc in online_chars:
-                        if not numeric_id_matches(oc.get('id', 0), picked_char.get('id', 0)):
-                            friend_list.append(online_social_friend_info(picked_char, oc))
+                    # The Add Friend panel has no scroll view: the APK makes one row per
+                    # entry, so only FRIEND_ADD_PANEL_ROWS fit above its Change button.
+                    # Send that many random players, skip existing friends/requests
+                    # (the client hides friendType 1 anyway) and rotate on each Change.
+                    candidates = [
+                        oc for oc in get_online_characters()
+                        if not numeric_id_matches(oc.get('id', 0), picked_char.get('id', 0))
+                        and social_candidate_friend_type(picked_char, oc.get('id', 0)) != 1
+                    ]
+                    random.shuffle(candidates)
+                    shown_before = FRIEND_ADD_LAST_SHOWN.get(str(picked_char.get('id', '')), set())
+                    candidates.sort(key=lambda oc: str(oc.get('id', '')) in shown_before)
+                    candidates = candidates[:FRIEND_ADD_PANEL_ROWS]
+                    FRIEND_ADD_LAST_SHOWN[str(picked_char.get('id', ''))] = {
+                        str(oc.get('id', '')) for oc in candidates}
+                    friend_list = [online_social_friend_info(picked_char, oc) for oc in candidates]
                     # ret_random_online_character_list: tag 0 = List<friend_info>
                     resp_data = encode_sproto([(0, friend_list)])
                     send_rpc_push(570, resp_data)
@@ -41335,6 +41350,18 @@ def client_handler(conn, addr):
                                     # follows the client's no-match path.
                                     if social_candidate_friend_type(picked_char, oc.get('id', 0)) != 1:
                                         friend_list.append(online_social_friend_info(picked_char, oc))
+                    # Same no-scroll panel: exact name first, then the closest matches.
+                    if len(friend_list) > FRIEND_ADD_PANEL_ROWS:
+                        ranked = sorted(
+                            (oc for oc in online_chars
+                             if oc.get('name') and search_name.lower() in oc.get('name', '').lower()
+                             and not numeric_id_matches(oc.get('id', 0), picked_char.get('id', 0))
+                             and social_candidate_friend_type(picked_char, oc.get('id', 0)) != 1),
+                            key=lambda oc: (oc.get('name', '').lower() != search_name.lower(),
+                                            not oc.get('name', '').lower().startswith(search_name.lower()),
+                                            len(oc.get('name', ''))))
+                        friend_list = [online_social_friend_info(picked_char, oc)
+                                       for oc in ranked[:FRIEND_ADD_PANEL_ROWS]]
                     match_count = len(friend_list)
                     if not friend_list:
                         # The APK uses an empty result to display its no-match notice,
