@@ -1,4 +1,6 @@
 import socket, struct, copy, threading, random, json, os, time, traceback, math, re, uuid, shutil
+import hmac
+import weakref
 import datetime
 import base64
 import io
@@ -1168,7 +1170,8 @@ try:
         with open(big_package_path, "r", encoding="utf-8") as table_file:
             for row in table_file:
                 parts = row.strip().split(",")
-                if len(parts) < 53 or parts[0] != "*" or not parts[1].strip().isdigit():
+                if (len(parts) < 53 or not parts[1].strip().isdigit()
+                        or (parts[0] != "*" and parts[1].strip() not in ("3", "7"))):
                     continue
                 try:
                     BIG_PACKAGE_DATA[parts[1].strip()] = {
@@ -1231,7 +1234,15 @@ try:
                 DAILY_BUY_CONFIG[parts[1]] = {
                     "id": parts[1], "product_id": parts[14].strip(),
                     "dollar": parts[15].strip(),
-                    "value": int(parts[16]) if parts[16].isdigit() else 0
+                    "value": int(parts[16]) if parts[16].isdigit() else 0,
+                    # (item id, quality, amount) like the other reward lists
+                    "items": [
+                        (parts[index].strip(),
+                         int(parts[index + 2]) if parts[index + 2].strip().isdigit() else 0,
+                         int(parts[index + 1]) if parts[index + 1].strip().isdigit() else 0)
+                        for index in range(2, 14, 3)
+                        if parts[index].strip()
+                    ],
                 }
     invest_path = os.path.join(text_asset_root, "InvestData")
     if os.path.exists(invest_path):
@@ -24842,20 +24853,40 @@ def _send_tab_reply(send_rpc_push, send_rpc_response, session, push_tag, payload
     if session is not None:
         send_rpc_response(session)
 
-def daily_buy_state_payload():
-    """Return the client daily-buy state map for configured product IDs."""
+def daily_buy_bought_today(char, daily_id):
+    record = (char or {}).get('daily_buy_purchases') or {}
+    return str(record.get(str(daily_id), '')) == str(current_daily_stamp())
+
+
+def daily_buy_state_payload(char=None):
+    """Daily Sales: state 0 = can buy, 1 = already bought today (resets at the daily reset)."""
     daily_buys = {
-        product_id: encode_sproto([(0, product_id), (1, 0)])
+        product_id: encode_sproto([(0, product_id), (1, 1 if daily_buy_bought_today(char, product_id) else 0)])
         for product_id in sorted(DAILY_BUY_CONFIG, key=lambda value: int(value))
     }
     return encode_sproto([(0, daily_buys)])
 
+def invest_pack_bought(char):
+    """Investment is a paid plan now. Characters that already claimed rewards before it
+    became paid keep it; new characters have to buy it."""
+    if (char or {}).get('invest_bought'):
+        return True
+    claims = (char or {}).get('invest_pack_claims')
+    return isinstance(claims, dict) and any(claims.values())
+
+
 def invest_pack_state_payload(char):
-    """Build free Investment reward states from player level and claim history."""
+    """Investment states: row 0 = -1 (shows Buy) until bought, then level/claim based."""
     claims = char.get('invest_pack_claims')
     if not isinstance(claims, dict):
         claims = {}
         char['invest_pack_claims'] = claims
+    if not invest_pack_bought(char):
+        investments = {
+            invest_id: encode_sproto([(0, invest_id), (1, -1 if invest_id == '0' else 0)])
+            for invest_id in sorted(INVEST_CONFIG, key=int)
+        }
+        return encode_sproto([(0, investments)])
     try:
         player_level = normalize_player_level(char)
     except (TypeError, ValueError):
@@ -24895,6 +24926,8 @@ def claim_invest_reward(char, invest_id):
 
     rewards = [(item_id, quality, amount)]
     with get_character_transaction_lock(char):
+        if not invest_pack_bought(char):
+            return False, [], 'investment not bought'
         player_level = normalize_player_level(char)
         if target_level <= 0 or player_level < target_level:
             return False, [], f'level {player_level} below target {target_level}'
@@ -30397,6 +30430,21 @@ def shop_product(product_id):
             if price:
                 return {'kind': 'bigsale', 'pid': pid, 'price': price, 'package_id': package_id,
                         'name': 'Big Sale Pack'}
+    for daily_id, row in DAILY_BUY_CONFIG.items():
+        if row.get('product_id') == pid:
+            price = _shop_money(row.get('dollar'))
+            if price and row.get('items'):
+                return {'kind': 'daily', 'pid': pid, 'price': price, 'daily_id': daily_id,
+                        'name': f"Daily Sale {daily_id}"}
+    for invest_id, row in INVEST_CONFIG.items():
+        if row.get('product_id') == pid and invest_id == '0':
+            return {'kind': 'invest', 'pid': pid, 'price': SHOP_INVEST_PRICE, 'name': 'Investment Plan'}
+    for package_id, pack in BIG_PACKAGE_DATA.items():
+        if pack.get('product_id') == pid and pack.get('sell_type') == 0:
+            price = _shop_money(pack.get('dollor'))
+            if price:
+                return {'kind': 'pack', 'pid': pid, 'price': price, 'package_id': package_id,
+                        'name': SHOP_PACK_NAMES.get(package_id, 'Special Pack')}
     for card_id, card in MONTHLY_CARD_DATA.items():
         if card.get('product_id') == pid:
             price = _shop_money(card.get('dollor'))
@@ -30454,6 +30502,37 @@ def shop_fulfil(char, product, order_id):
         _shop_mail(char, 'Big Sale', f"Thank you for your purchase! Your Big Sale pack. Order {order_id}.", rewards)
         send_push_to_char(int(char.get('id', 0) or 0), 656, big_sale_state_payload(char))
         detail = f"big sale {product['package_id']}"
+    elif kind == 'daily':
+        row = DAILY_BUY_CONFIG.get(product['daily_id'], {})
+        with get_character_transaction_lock(char):
+            char.setdefault('daily_buy_purchases', {})[product['daily_id']] = str(current_daily_stamp())
+        _shop_mail(char, 'Daily Sale', f"Thank you for your purchase! Your Daily Sale pack. Order {order_id}.",
+                   row.get('items', []))
+        cid = int(char.get('id', 0) or 0)
+        send_push_to_char(cid, 650, encode_sproto([
+            (0, []), (1, 4), (3, product['daily_id']), (7, 0)]))
+        send_push_to_char(cid, 646, daily_buy_state_payload(char))
+        detail = f"daily sale {product['daily_id']}"
+    elif kind == 'invest':
+        with get_character_transaction_lock(char):
+            char['invest_bought'] = True
+            char['invest_bought_at'] = int(time.time())
+        cid = int(char.get('id', 0) or 0)
+        send_push_to_char(cid, 655, invest_pack_state_payload(char))
+        send_push_to_char(cid, 645, invest_pack_state_payload(char))
+        detail = 'investment plan'
+    elif kind == 'pack':
+        row = BIG_PACKAGE_DATA.get(product['package_id'], {})
+        rewards = _big_sale_rewards(row, char.get('prof', 0))
+        with get_character_transaction_lock(char):
+            purchases = char.setdefault('big_pack_purchases', {})
+            purchases[product['package_id']] = int(purchases.get(product['package_id'], 0) or 0) + 1
+        _shop_mail(char, product['name'], f"Thank you for your purchase! Your {product['name']}. Order {order_id}.",
+                   rewards)
+        cid = int(char.get('id', 0) or 0)
+        send_push_to_char(cid, 650, encode_sproto([(0, []), (1, 3), (3, product['package_id']), (7, 0)]))
+        send_push_to_char(cid, 648, big_pack_state_payload(char, shop_char_is_tester(char)))
+        detail = f"pack {product['package_id']}"
     else:
         with get_character_transaction_lock(char):
             card = char.setdefault('monthly_card', {})
@@ -30461,11 +30540,136 @@ def shop_fulfil(char, product, order_id):
             card['bought_at'] = int(time.time())
         send_push_to_char(int(char.get('id', 0) or 0), 678, monthly_card_state_payload(char))
         detail = f"monthly card +{MONTHLY_CARD_DAYS} days"
-    with get_character_transaction_lock(char):
-        char['shop_spent_cents'] = int(char.get('shop_spent_cents', 0) or 0) + int(product['price'].replace('.', ''))
+    if not str(order_id).startswith('TEST-'):          # test-APK buys are free: not real spending
+        with get_character_transaction_lock(char):
+            char['shop_spent_cents'] = int(char.get('shop_spent_cents', 0) or 0) + int(product['price'].replace('.', ''))
     schedule_character_db_save(urgent=True)
     print(f"[SHOP] delivered order={order_id} char={char.get('id')} {product['pid']} -> {detail}")
     return detail
+
+
+# ---- Shop gating: what may be sold to whom ----------------------------------------------------
+# Investment price (InvestData still says 19.99; the APKs show 12.99).
+SHOP_INVEST_PRICE = '12.99'
+# BigPackage (sell_type 0) packs sold to every player. Until an id is added here, the pack is only
+# shown/sold to the XMAS test APK. 1/4 = new user packs, 7 = Sales pack, 3 = Christmas pack.
+SHOP_PUBLISHED_PACKS = set()
+# Packs that, once published, are only sold during their event window.
+SHOP_EVENT_ONLY_PACKS = {'3'}
+SHOP_PACK_NAMES = {'1': 'New User Pack', '4': 'New User Pack', '3': 'Christmas Pack', '7': 'Sales Pack'}
+# The XMAS test APK proves itself with this key (Railway variable SHOP_TEST_KEY). That connection
+# buys directly, without PayPal. Empty = test buying is off.
+SHOP_TEST_KEY = os.environ.get('SHOP_TEST_KEY', '').strip()
+SHOP_TEST_CONNS = {}                                  # char id -> the tester connection (weak)
+SHOP_TEST_LOCK = threading.Lock()
+
+
+def _shop_conn_ref(conn):
+    try:
+        return weakref.ref(conn)
+    except TypeError:
+        return lambda: conn
+
+
+def shop_register_tester(conn, char, key):
+    ok = bool(SHOP_TEST_KEY) and hmac.compare_digest(str(key or '').encode(), SHOP_TEST_KEY.encode())
+    with SHOP_TEST_LOCK:
+        if ok:
+            SHOP_TEST_CONNS[str(char.get('id'))] = _shop_conn_ref(conn)
+        else:
+            SHOP_TEST_CONNS.pop(str(char.get('id')), None)
+    return ok
+
+
+def shop_conn_is_tester(conn, char):
+    with SHOP_TEST_LOCK:
+        ref = SHOP_TEST_CONNS.get(str((char or {}).get('id')))
+    return ref is not None and conn is not None and ref() is conn
+
+
+def shop_char_is_tester(char):
+    with SHOP_TEST_LOCK:
+        ref = SHOP_TEST_CONNS.get(str((char or {}).get('id')))
+    tester_conn = ref() if ref is not None else None
+    return tester_conn is not None and is_current_character_connection(tester_conn, char)
+
+
+def shop_event_live(package_id, now=None):
+    if str(package_id) == '3':
+        now = time.time() if now is None else now
+        return XMAS_GIFT_CONFIG['start'] <= now < XMAS_GIFT_CONFIG['end']
+    return True
+
+
+def shop_pack_visible(char, package_id, tester, now=None):
+    package_id = str(package_id)
+    row = BIG_PACKAGE_DATA.get(package_id)
+    if not row or row.get('sell_type') != 0 or not row.get('product_id'):
+        return False
+    if not tester:
+        if package_id not in SHOP_PUBLISHED_PACKS:
+            return False
+        if package_id in SHOP_EVENT_ONLY_PACKS and not shop_event_live(package_id, now):
+            return False
+    try:
+        level = int((char or {}).get('level', 1) or 1)
+    except (TypeError, ValueError):
+        level = 1
+    return row.get('level_min', 0) <= level <= row.get('level_max', 80)
+
+
+def big_pack_bought(char, package_id):
+    purchases = (char or {}).get('big_pack_purchases') or {}
+    try:
+        return int(purchases.get(str(package_id), 0) or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def big_pack_state_payload(char, tester=False):
+    """ret_request_big_pack (648): the one-time BigSales packs this player may see. 0 = can buy."""
+    packs = {}
+    for package_id in sorted(BIG_PACKAGE_DATA, key=int):
+        if not shop_pack_visible(char, package_id, tester):
+            continue
+        packs[package_id] = encode_sproto([
+            (0, package_id), (1, 1 if big_pack_bought(char, package_id) else 0), (2, 1), (3, 0)])
+    return encode_sproto([(3, packs)])
+
+
+def shop_product_check(char, product, tester=False):
+    """'' when this character may buy the product now, else why not (shown to the player)."""
+    kind = product.get('kind')
+    if kind == 'daily' and daily_buy_bought_today(char, product['daily_id']):
+        return 'You already bought this Daily Sale today. It comes back after the daily reset.'
+    if kind == 'invest' and invest_pack_bought(char):
+        return 'You already own the Investment Plan.'
+    if kind == 'pack':
+        if not shop_pack_visible(char, product['package_id'], tester):
+            return 'This pack is not available.'
+        if big_pack_bought(char, product['package_id']):
+            return 'You already bought this pack.'
+    return ''
+
+
+def handle_shop_test_buy(conn, char, sku, send_rpc_push):
+    """XMAS test APK: deliver a shop product as paid, without PayPal."""
+    if not shop_conn_is_tester(conn, char):
+        _lucky_spin_push(send_rpc_push, ['shop', 'msg=Test purchases are not enabled.'])
+        return
+    product = shop_product(sku)
+    if not product:
+        _lucky_spin_push(send_rpc_push, ['shop', f"msg=Unknown product {str(sku)[:40]}."])
+        return
+    reason = shop_product_check(char, product, tester=True)
+    if reason:
+        _lucky_spin_push(send_rpc_push, ['shop', 'msg=' + reason])
+        return
+    order_id = 'TEST-' + uuid.uuid4().hex[:12].upper()
+    detail = shop_fulfil(char, product, order_id)
+    print(f"[SHOP TEST] char={char.get('id')} {product['pid']} {product['price']} {SHOP_CURRENCY} -> {detail}")
+    _lucky_spin_push(send_rpc_push, ['shop', f"msg=TEST purchase: {product['name']} ({product['price']} EUR) "
+                                             "delivered. Check your mail."])
 
 
 def _shop_page(conn, title, message, ok=True, status='200 OK', location=None):
@@ -30495,6 +30699,9 @@ def _serve_shop_http(conn, method, normalized, query):
             char = _guild_char_by_id(cid) if cid.isdigit() else None
             if not product or not char:
                 return _shop_page(conn, 'Not available', 'This item or character could not be found.', ok=False, status='404 Not Found')
+            reason = shop_product_check(char, product)
+            if reason:
+                return _shop_page(conn, 'Not available', reason, ok=False)
             body = {
                 'intent': 'CAPTURE',
                 'purchase_units': [{
@@ -30812,6 +31019,14 @@ def handle_lucky_spin(picked_char, body, conn, send_rpc_push, conn_id=None):
     arg = get_val_str(body, 1, '')
     if picked_char and op == 'xmas':
         handle_xmas_gift(picked_char, arg, conn, send_rpc_push, conn_id)
+        return
+    if picked_char and op == 'shoptest':
+        ok = shop_register_tester(conn, picked_char, arg)
+        print(f"[SHOP TEST] char={picked_char.get('id')} test mode {'ON' if ok else 'refused'}")
+        _lucky_spin_push(send_rpc_push, ['shop', f"test={1 if ok else 0}"])
+        return
+    if picked_char and op == 'shopbuy':
+        handle_shop_test_buy(conn, picked_char, arg, send_rpc_push)
         return
     if not picked_char or _lucky_spin_set(picked_char) is None:
         return
@@ -39402,7 +39617,7 @@ def client_handler(conn, addr):
                 elif msg == 258 and picked_char: # request_daily_buy
                     _send_tab_reply(
                         send_rpc_push, send_rpc_response, session,
-                        646, daily_buy_state_payload()
+                        646, daily_buy_state_payload(picked_char)
                     )
 
                 elif msg == 277 and picked_char: # update_sex_mini_score
@@ -39942,6 +40157,13 @@ def client_handler(conn, addr):
                 elif msg == 244 and picked_char: # request_slot_sum_reward
                     send_rpc_push(
                         635, claim_slot_sum_reward(picked_char, conn, send_rpc_push)
+                    )
+
+                elif msg == 260 and picked_char: # request_big_pack (BigSales popup)
+                    _send_tab_reply(
+                        send_rpc_push, send_rpc_response, session,
+                        648, big_pack_state_payload(
+                            picked_char, shop_conn_is_tester(conn, picked_char))
                     )
 
                 elif msg == 257 and picked_char: # request_invest_pack
@@ -42037,8 +42259,10 @@ def start_team_exp_run(team, copy_id):
         char['exp_defer_start'] = True
         char['exp_stage_state'] = state
         char['hp'] = get_character_stats(char)['hp_max']
+        # Start at the stage entry, not the lobby spot: movement before map_ready
+        # would otherwise crawl from the city position toward the stage.
         state['player_auth_pos'][member_id] = list(
-            char.get('pos') or default_map_spawn_position(char.get('map_id')))
+            default_map_spawn_position(exp_run_map_id(state)))
         state['player_auth_move_at'][member_id] = time.monotonic()
         sync_char_attrs_rpc(conn, char)
         send_push_to_char(member_id, 555, sync_copy_scenes(char))
@@ -42140,7 +42364,7 @@ def start_team_equipment_run(team, copy_id):
         member['team_goal_copy'] = copy_id
         member['hp'] = get_character_stats(member)['hp_max']
         state['player_auth_pos'][cid] = list(
-            member.get('pos') or default_map_spawn_position(member.get('map_id')))
+            default_map_spawn_position(exp_run_map_id(state)))
         state['player_auth_move_at'][cid] = time.monotonic()
         sync_char_attrs_rpc(member_conn, member)
         send_push_to_char(cid, 555, sync_copy_scenes(member))
@@ -42252,7 +42476,7 @@ def start_solo_equipment_run(conn, char, copy_id, use_time_item, send_rpc_push):
     char['hp'] = get_character_stats(char)['hp_max']
     record_daily_active_event(char, 0, send_rpc_push)
     state['player_auth_pos'][char_id] = list(
-        char.get('pos') or default_map_spawn_position(char.get('map_id')))
+        default_map_spawn_position(exp_run_map_id(state)))
     state['player_auth_move_at'][char_id] = time.monotonic()
     sync_char_attrs_rpc(conn, char)
     send_rpc_push(555, sync_copy_scenes(char))
