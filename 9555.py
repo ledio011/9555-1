@@ -30533,11 +30533,13 @@ def _xmas_gift_last_open(char):
 
 
 def _xmas_gift_next(char):
-    """Epoch when this player may open the gift again: 24 h after their last open."""
+    """Epoch when this player may open the gift (again): 24 h after their last open,
+    and never before the event starts (testers excepted). 0 = can open now/never opened."""
     last = _xmas_gift_last_open(char)
-    if last <= 0:
-        return 0
-    return last + int(XMAS_GIFT_CONFIG.get('cooldown', 24 * 3600))
+    next_open = last + int(XMAS_GIFT_CONFIG.get('cooldown', 24 * 3600)) if last > 0 else 0
+    if not _xmas_gift_tester(char):
+        next_open = max(next_open, int(XMAS_GIFT_CONFIG['start']))
+    return next_open
 
 
 def _xmas_gift_ready(char):
@@ -30547,7 +30549,7 @@ def _xmas_gift_ready(char):
         return False
     if not XMAS_GIFT_CONFIG.get('daily', True):
         return True
-    return int(time.time()) >= _xmas_gift_next(char)
+    return int(time.time()) >= _xmas_gift_next(char)   # countdown and readiness use the same moment
 
 
 def _xmas_gift_roll(char):
