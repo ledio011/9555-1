@@ -19896,8 +19896,16 @@ def function_unlock_payload(character):
             func_state = 1
         funcs[fid] = encode_sproto([(0, fid), (1, func_state)])
 
+    try:
+        tester = shop_char_is_tester(character)
+        big_pack_flag = 1 if any(
+            shop_pack_visible(character, package_id, tester)
+            and not big_pack_bought(character, package_id)
+            for package_id in BIG_PACKAGE_DATA) else 0
+    except Exception:
+        big_pack_flag = 0
     return encode_sproto([
-        (0, int(time.time())), (2, 0), (3, 3), (4, 10000),
+        (0, int(time.time())), (2, 0), (3, 3), (4, 10000), (6, big_pack_flag),
         (8, 0), (9, funcs), (10, push_mask),
         (11, _guild_champion_id()), (12, random.randint(1, 10000)),
         (13, 1), (14, int(time.time()))
@@ -24867,12 +24875,9 @@ def daily_buy_state_payload(char=None):
     return encode_sproto([(0, daily_buys)])
 
 def invest_pack_bought(char):
-    """Investment is a paid plan now. Characters that already claimed rewards before it
-    became paid keep it; new characters have to buy it."""
-    if (char or {}).get('invest_bought'):
-        return True
-    claims = (char or {}).get('invest_pack_claims')
-    return isinstance(claims, dict) and any(claims.values())
+    """Investment is a paid plan: only a real (or XMAS-test) purchase unlocks it. Rewards that
+    were claimed while it was free are reset when the plan is bought, so buyers get all of it."""
+    return bool((char or {}).get('invest_bought'))
 
 
 def invest_pack_state_payload(char):
@@ -30515,6 +30520,10 @@ def shop_fulfil(char, product, order_id):
         detail = f"daily sale {product['daily_id']}"
     elif kind == 'invest':
         with get_character_transaction_lock(char):
+            old_claims = char.get('invest_pack_claims')
+            if isinstance(old_claims, dict) and old_claims:
+                char['invest_free_claims_before_buy'] = dict(old_claims)   # kept for support
+            char['invest_pack_claims'] = {}
             char['invest_bought'] = True
             char['invest_bought_at'] = int(time.time())
         cid = int(char.get('id', 0) or 0)
