@@ -9640,8 +9640,8 @@ def spawn_tower_map_npcs(conn, map_id, char):
         if inst_id not in run['active_npcs']:
             run['active_npcs'].append(inst_id)
         if not send_rpc_push_safe(conn, 509, encode_sproto([(0, attr)])):
-            print(f"[GOTHAM ESCORT] target create push failed player={owner_id} "
-                  f"mission={mission_id} npc={inst_id}")
+            print(f"[TOWER] npc create push failed player={char_id} "
+                  f"map={map_id} npc={inst_id}")
             return False
         sync_npc_attrs_rpc(
             conn, inst_id, get_npc_attr(nid, player_level), NPC_HP_MAP.get(inst_id, 0))
@@ -9970,7 +9970,7 @@ def tower_finish_run(char, run_id, won, conn=None, send_rpc_push=None):
         clear_tower_npcs(char, active_conn, push)
         save_chars(all_accounts_chars)
         if push:
-            if push(552, result) is not False:
+            if push(552, tower_run_result_payload(run, run["pending_result"])) is not False:
                 run["pending_result"] = None
                 save_chars(all_accounts_chars)
         print(f"[TOWER] finished player={char_id} floor={floor_id} win={won} rewards={len(rewards or [])}")
@@ -36370,6 +36370,9 @@ def client_handler(conn, addr):
                                         send_rpc_push(510, encode_sproto([(0, aoi_attr)]))
 
                                     did = picked_char.get('active_domin_id', '1')
+                                    capture_story_current = (
+                                        str(did) == "1"
+                                        and _domin_capture_story_current(picked_char, str(did)))
                                     debug_log(f"[CAPTURE] boss {target_id} defeated; winning district={did}")
                                     capture_enemy = picked_char.get('_domin_capture_enemy') or {}
                                     is_player_rival = capture_enemy.get('kind') == 'player'
