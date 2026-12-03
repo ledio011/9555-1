@@ -101,7 +101,7 @@ CHAR_DB = persistent_state_path("characters_final.json")
 BAK_DB = persistent_state_path("characters_final.json.bak")
 TMP_DB = CHAR_DB + ".tmp"
 RESOURCE_ROOT = os.path.join(SCRIPT_DIR, "assets")
-RESOURCE_DATA_VERSION = 228  # bump whenever files in the resource folder change so phones re-check
+RESOURCE_DATA_VERSION = 229  # bump whenever files in the resource folder change so phones re-check
 RESOURCE_FOLDER = "RES_205"  # folder under assets/ that holds the updater files for every version
 server_session_counter = 8000
 GLOBAL_INST_COUNTER = 3000000
@@ -30712,6 +30712,12 @@ def client_handler(conn, addr):
                 conn.sendall(struct.pack(">H", len(pf_p)) + pf_p)
             debug_log(f"[TX] PUSH TAG={tag} SIZE={len(data)}")
             return True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as error:
+            # The phone already closed this socket (app closed, network switch
+            # or a reconnect on a new socket). Nothing to repair: the handler's
+            # cleanup runs when its own read fails.
+            debug_log(f"[TX] PUSH TAG={tag} dropped, client gone ({error.__class__.__name__})")
+            return False
         except Exception:
             print(f"[!] FAILED TO SEND PUSH TAG={tag}")
             traceback.print_exc()
@@ -41313,6 +41319,10 @@ def client_handler(conn, addr):
                 ph = encode_sproto([(1, session)]); pf = sproto_pack(ph + encode_sproto([]))
                 conn.sendall(struct.pack(">H", len(pf)) + pf)
 
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+        # The client went away while we were answering it: a normal disconnect,
+        # not a server bug. The cleanup below still runs.
+        print(f"[-] Client connection lost: {addr} ({exc.__class__.__name__})")
     except Exception as exc:
         print(f"[!] Client handler exception for {addr}: {exc}")
         traceback.print_exc()
