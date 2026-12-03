@@ -3538,7 +3538,10 @@ def _serializable_character_data(value, seen=None):
             # timeout avoids a lock-order wait with handlers that save while
             # holding another character's lock.
             char_lock = get_character_transaction_lock(value)
-            locked = char_lock.acquire(timeout=2.0)
+            # A real equip swap holds this lock for microseconds; a lock held longer
+            # belongs to a handler that already finished its change and is
+            # waiting for this very save, so do not stall the write 2 s on it.
+            locked = char_lock.acquire(timeout=0.1)
             try:
                 seen.add(marker)
                 result = {
@@ -3576,10 +3579,10 @@ def _serializable_character_data(value, seen=None):
     return value
 
 SAVE_STATS_LOCK = threading.Lock()
-SAVE_STATS = {'since': time.time(), 'count': 0, 'seconds': 0.0, 'callers': {}}
+SAVE_STATS = {'since': time.time(), 'count': 0, 'shared': 0, 'seconds': 0.0, 'callers': {}}
 
 
-def _record_save_caller(duration):
+def _record_save_caller(duration, shared=False):
     """Remember which code path asked for a full save; print a summary every 60 s."""
     try:
         import sys as _sys
@@ -3593,27 +3596,72 @@ def _record_save_caller(duration):
         key = ' <- '.join(frames) or 'unknown'
         report = None
         with SAVE_STATS_LOCK:
-            SAVE_STATS['count'] += 1
-            SAVE_STATS['seconds'] += duration
+            if shared:
+                SAVE_STATS['shared'] += 1
+            else:
+                SAVE_STATS['count'] += 1
+                SAVE_STATS['seconds'] += duration
             SAVE_STATS['callers'][key] = SAVE_STATS['callers'].get(key, 0) + 1
             if time.time() - SAVE_STATS['since'] >= 60:
                 report = dict(SAVE_STATS)
-                SAVE_STATS.update(since=time.time(), count=0, seconds=0.0, callers={})
+                SAVE_STATS.update(since=time.time(), count=0, shared=0, seconds=0.0, callers={})
         if report:
             top = sorted(report['callers'].items(), key=lambda kv: -kv[1])[:12]
             print(f"[SAVE STATS] {report['count']} full saves in last 60s, "
-                  f"{report['seconds']:.1f}s spent writing", flush=True)
+                  f"{report['seconds']:.1f}s spent writing, "
+                  f"{report.get('shared', 0)} callers shared a save", flush=True)
             for caller, n in top:
                 print(f"[SAVE STATS]   {n:4d} x {caller}", flush=True)
     except Exception:
         pass
 
 
+CHAR_DB_SAVE_GROUP = threading.Condition(threading.Lock())
+CHAR_DB_SAVE_GROUP_STATE = {'writing': False, 'started': 0, 'done': 0, 'result': True}
+
+
 def save_chars(data):
-    """Serialize concurrent writers before using the shared atomic-save files."""
-    with CHAR_DB_SAVE_LOCK:
-        started = time.time()
-        result = _save_chars_atomic(data)
+    """Write the character DB to disk (atomic, fsynced).
+
+    Callers that arrive while a write is running no longer queue up to write
+    the same 5 MB one after another: they all share the next write, which
+    starts after they called and so contains their changes. The return value
+    is still that write's real result.
+    """
+    if data is not all_accounts_chars:
+        with CHAR_DB_SAVE_LOCK:
+            started = time.time()
+            result = _save_chars_atomic(data)
+        _record_save_caller(time.time() - started)
+        return result
+    state = CHAR_DB_SAVE_GROUP_STATE
+    with CHAR_DB_SAVE_GROUP:
+        needed = state['started'] + 1
+        while True:
+            if state['done'] >= needed:
+                result = state['result']
+                break
+            if not state['writing']:
+                state['writing'] = True
+                state['started'] += 1
+                my_seq = state['started']
+                result = None
+                break
+            CHAR_DB_SAVE_GROUP.wait()
+    if result is not None:
+        _record_save_caller(0.0, shared=True)
+        return result
+    result = False
+    started = time.time()
+    try:
+        with CHAR_DB_SAVE_LOCK:
+            result = _save_chars_atomic(data)
+    finally:
+        with CHAR_DB_SAVE_GROUP:
+            state['writing'] = False
+            state['done'] = my_seq
+            state['result'] = bool(result)
+            CHAR_DB_SAVE_GROUP.notify_all()
     _record_save_caller(time.time() - started)
     return result
 
@@ -8861,7 +8909,7 @@ def sync_char_attrs_rpc(conn, picked_char, conn_id=None, stats=None):
         (0, picked_char['id']), (1, attr_oth), (2, attr_base), (3, attr_all), (5, prop)
     ])
 
-    print(f"[PLAYER SYNC] HP={hp_cur}/{stats['hp_max']} POWER={stats['power']} LV={stats['lv']}")
+    debug_log(f"[PLAYER SYNC] HP={hp_cur}/{stats['hp_max']} POWER={stats['power']} LV={stats['lv']}")
     try:
         ph_p = encode_sproto([(0, 510)])
         pf_p = sproto_pack(ph_p + encode_sproto([(0, aoi_attr)]))
@@ -14484,7 +14532,7 @@ def _prison_npc_ai_tick():
                         relife_offer_type(victim_char.get("map_id", "")),
                         relife_cfg.get("use_count", 1), "9011")
                     send_rpc_push_safe(victim_conn, 618, offer)
-                    save_chars(all_accounts_chars)
+                    schedule_character_db_save(urgent=True)
 
         global PRISON_NPC_AOI_REFRESH_AT
         if now >= PRISON_NPC_AOI_REFRESH_AT:
@@ -22034,6 +22082,109 @@ def sync_copy_scenes(picked_char):
         copies[str(copy_id)] = encode_sproto(info_fields)
     return encode_sproto([(0, copies)])
 
+CLASS_ARMOR_TOKEN_QUALITIES = (3, 2, 1, 0)  # purple / blue / green / white
+
+
+def is_class_armor_token(item_id):
+    """ItemData type 13 rows (8002..8008, 8102...) are icon-only 'Class N armor' items."""
+    try:
+        return int(ITEM_CONFIG.get(str(item_id), {}).get('type', -1)) == 13
+    except (TypeError, ValueError):
+        return False
+
+
+def roll_class_armor_equipment(char, token_id):
+    """One real EquipData armor piece (head..neck) of the token's class for this
+    player's job, preferring pieces the player's level can already wear."""
+    try:
+        tier = int(token_id) % 10
+        profession = int(char.get('prof', char.get('profession', -1)))
+        level = int(char.get('level', 1) or 1)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    wearable, any_level = [], []
+    for equip_id, equip_cfg in EQUIP_CONFIG.items():
+        equip_id = str(equip_id)
+        item_cfg = ITEM_CONFIG.get(equip_id, {})
+        try:
+            if (not valid_package_reward_item(equip_id)
+                    or not 1 <= int(equip_cfg.get('position', -1)) <= 5
+                    or int(equip_cfg.get('class', 0)) != tier
+                    or int(equip_cfg.get('job', -1)) not in (-1, profession)
+                    or int(item_cfg.get('type', -1)) != 2):
+                continue
+            any_level.append(equip_id)
+            if int(item_cfg.get('level', 1)) <= level:
+                wearable.append(equip_id)
+        except (TypeError, ValueError):
+            continue
+    pool = wearable or any_level
+    return random.choice(pool) if pool else None
+
+
+def convert_class_armor_tokens(char, rewards, quality_pool=CLASS_ARMOR_TOKEN_QUALITIES):
+    """Replace class-armor icon items in an (id, quality, amount) reward list with
+    real equipment, one piece per amount. A token with its own colour keeps it;
+    a colourless (0) token rolls from quality_pool."""
+    out = []
+    for entry in rewards:
+        item_id = str(entry[0])
+        if not is_class_armor_token(item_id):
+            out.append(entry)
+            continue
+        try:
+            if len(entry) > 2:
+                quality, amount = int(entry[1] or 0), int(entry[2])
+            else:
+                quality, amount = 0, int(entry[1])
+        except (TypeError, ValueError):
+            out.append(entry)
+            continue
+        for _ in range(max(0, amount)):
+            equip_id = roll_class_armor_equipment(char, item_id)
+            if not equip_id:
+                print(f"[CLASS ARMOR] no equipment for token={item_id} "
+                      f"player={char.get('id')} prof={char.get('prof')}")
+                out.append((item_id, quality, 1))
+                continue
+            piece_quality = quality if quality > 0 else (
+                random.choice(quality_pool) if quality_pool else 0)
+            out.append((equip_id, piece_quality, 1))
+    return out
+
+
+def migrate_class_armor_tokens(char):
+    """Swap class-armor icon items already sitting in the item bag for real equipment."""
+    bag = char.get('inventory')
+    if not isinstance(bag, list):
+        return False
+    if not any(isinstance(item, dict) and is_class_armor_token(item.get('id'))
+               for item in bag):
+        return False
+    changed = False
+    with get_character_transaction_lock(char):
+        for item in [item for item in bag
+                     if isinstance(item, dict) and is_class_armor_token(item.get('id'))]:
+            try:
+                token = (str(item['id']), int(item.get('quality', 0) or 0),
+                         int(item.get('amount', 1) or 1))
+            except (KeyError, TypeError, ValueError):
+                continue
+            rows = convert_class_armor_tokens(char, [token])
+            if (not rows or any(is_class_armor_token(row[0]) for row in rows)
+                    or not can_add_reward_list_to_inventory(char, rows)):
+                continue
+            bag.remove(item)
+            for equip_id, quality, amount in rows:
+                add_to_inventory(char, equip_id, amount, quality=quality)
+            changed = True
+            print(f"[CLASS ARMOR] player={char.get('id')} token={token[0]}x{token[2]} "
+                  f"-> {[(row[0], row[1]) for row in rows]}")
+    if changed:
+        schedule_character_db_save(urgent=True)
+    return changed
+
+
 def grant_item_rewards(picked_char, rewards_list, conn=None, send_rpc_push=None, save=True):
     """Grants EXP, Cash, and Inventory items, handles level-ups, and syncs attributes.
 
@@ -22048,6 +22199,7 @@ def grant_item_rewards(picked_char, rewards_list, conn=None, send_rpc_push=None,
     tvshow_item_ids = set()
     overflow_rewards = []
 
+    rewards_list = convert_class_armor_tokens(picked_char, rewards_list)
     for entry in rewards_list:
         item_id = str(entry[0])
         amount = int(entry[2]) if len(entry) > 2 else int(entry[1])
@@ -23324,6 +23476,8 @@ def claim_mail_reward_entries(picked_char, mail_entries, all_chars, conn, send_r
 
     if not rewards:
         return 'no_rewards'
+    # Old Gang Battle mails carry the 8008 icon item: hand out the armor itself.
+    rewards = convert_class_armor_tokens(picked_char, rewards)
     if not can_add_reward_list_to_inventory(picked_char, rewards):
         return 'inventory_full'
     try:
@@ -23575,7 +23729,9 @@ def start_map_transition(conn, picked_char, target_map_id, send_rpc_push, overri
     if is_cash_stage_map(target_map_id):
         record_retrieve_participation(picked_char, '10', persist=False)
 
-    save_chars(all_accounts_chars)
+    # Every map change used to write the whole database on the player's own
+    # connection (1-14 s under load). The coalesced writer saves it within 0.4 s.
+    schedule_character_db_save(urgent=True)
     # TAG 503: enter_map
     debug_log("[DEBUG] BEFORE MAP ENTER")
     try:
@@ -23853,7 +24009,7 @@ def _sync_friend_online_state(char_id, state):
                                             c.sendall(syn_pkt)
                                     else:
                                         c.sendall(syn_pkt)
-                                    print(f"[FRIEND] Online state sync: {char_id} state={state} to {ch.get('id', 0)} (friend)")
+                                    debug_log(f"[FRIEND] Online state sync: {char_id} state={state} to {ch.get('id', 0)} (friend)")
                                 if updated_enemies:
                                     # syn_friend_info (538) always calls the
                                     # APK's UpdateFriendInfo(), which inserts
@@ -23862,7 +24018,7 @@ def _sync_friend_online_state(char_id, state):
                                     # real response handler (534, type=1).
                                     enemy_update = build_social_enemy_update(ch)
                                     if send_rpc_push_safe(c, 534, enemy_update):
-                                        print(f"[FRIEND] Enemy online state sync: {char_id} state={state} to {ch.get('id', 0)}")
+                                        debug_log(f"[FRIEND] Enemy online state sync: {char_id} state={state} to {ch.get('id', 0)}")
                             except Exception:
                                 pass
                     break
@@ -25120,18 +25276,12 @@ def _wild_boss_deliver_rewards_locked(row, record, char_id, rewards, notify=True
         return None
 
     if in_scene and can_add_reward_list_to_inventory(char, rewards):
+        # Granted in memory under the character's lock; the whole payout is
+        # written once afterwards (a full save per player used to run here,
+        # inside the Raid Boss lock, on the killer's connection: everyone in
+        # the fight froze, timed out and reconnected before seeing results).
         with get_character_transaction_lock(char):
-            try:
-                snapshot = copy.deepcopy(char)
-            except Exception as snapshot_error:
-                print(f"[WILD BOSS REWARD BLOCKED] snapshot failed player={char_id}: {snapshot_error}")
-                return None
             grant_item_rewards(char, rewards, save=False)
-            if not save_chars(all_accounts_chars):
-                char.clear()
-                char.update(snapshot)
-                print(f"[WILD BOSS REWARD BLOCKED] save failed player={char_id}")
-                return None
         claims[claim_key] = True
         delivered_rows[claim_key] = list(rewards)
         sync_char_attrs_rpc(conn, char)
@@ -25161,10 +25311,11 @@ def _wild_boss_deliver_rewards_locked(row, record, char_id, rewards, notify=True
     by_item_id = {}
     for item_id, quality, amount in rewards:
         item_id = str(item_id)
-        if item_id in by_item_id:
-            by_item_id[item_id]['count'] += int(amount)
+        key = (item_id, int(quality))         # two armors of one id keep their own colours
+        if key in by_item_id:
+            by_item_id[key]['count'] += int(amount)
         else:
-            by_item_id[item_id] = {
+            by_item_id[key] = {
                 'itemId': item_id, 'count': int(amount),
                 'quality': int(quality), 'count2': 0
             }
@@ -25178,10 +25329,6 @@ def _wild_boss_deliver_rewards_locked(row, record, char_id, rewards, notify=True
         'wildBossRewardKey': source_key
     }
     mails.append(mail_entry)
-    if not save_chars(all_accounts_chars):
-        mails.remove(mail_entry)
-        print(f"[WILD BOSS REWARD BLOCKED] mail save failed player={char_id}")
-        return None
     claims[claim_key] = True
     delivered_rows[claim_key] = list(rewards)
     send_push_to_char(char_id, 531, build_mail_update(mail_entry))
@@ -25199,6 +25346,7 @@ def _wild_boss_distribute_rewards_locked(row, record, notify=True):
     delivered = {}
     if not record.get('win'):
         return delivered
+    claims_before = len(record.get('reward_claims', {}) or {})
     for char_id, selectors in _wild_boss_awards_by_player(row, record).items():
         conn, char = ALL_CONNECTIONS.get(int(char_id), (None, None))
         if not char or not is_current_character_connection(conn, char):
@@ -25219,6 +25367,10 @@ def _wild_boss_distribute_rewards_locked(row, record, notify=True):
         paid = _wild_boss_deliver_rewards(row, record, char_id, rewards, notify)
         if paid is not None:
             delivered[str(char_id)] = paid
+    if len(record.get('reward_claims', {}) or {}) != claims_before:
+        # One write for the whole payout, off this thread (the results screen
+        # must not wait for a multi-second database save).
+        schedule_character_db_save(urgent=True)
     return delivered
 
 
@@ -26100,7 +26252,7 @@ def _wild_boss_ai_tick_locked(key, record):
             relife_state_changed = True
             send_rpc_push_safe(victim_conn, 618, offer)
     if relife_state_changed:
-        save_chars(all_accounts_chars)
+        schedule_character_db_save(urgent=True)
 
 
 def _wild_boss_apply_hit(conn, char, target_id, client_dmg, skill_id,
@@ -26205,9 +26357,16 @@ def _wild_boss_apply_hit(conn, char, target_id, client_dmg, skill_id,
                     and int(peer_char.get('_wild_boss_event_start', 0) or 0)
                     == event_start):
                 sync_npc_attrs_rpc(peer_conn, int(target_id), stats, record['hp'])
-        if record['hp'] <= 0:
+        killed = record['hp'] <= 0
+        if killed:
             DEAD_NPC_SET.add(int(target_id))
-            _wild_boss_finish((boss_id, event_start), True, int(char.get('id', 0) or 0))
+    if killed:
+        # Results, rewards and the server-wide activity refresh run on their
+        # own thread, never inside WILD_BOSS_LOCK or on the killer's socket.
+        threading.Thread(
+            target=_wild_boss_finish,
+            args=((boss_id, event_start), True, int(char.get('id', 0) or 0)),
+            daemon=True, name=f'wild-boss-finish-{boss_id}-{event_start}').start()
     return True
 
 
@@ -28223,6 +28382,8 @@ def _guild_battle_score_info_bytes(char, viewer_side=False):
 
 # Gang Battle rewards (GuildBattleData drop rows 37xxx are not in the client export;
 # items follow its preview row 800001: Class 8 armor, Contribution, Honor, World Speaker).
+# '8008' is only the Class 8 icon: each winner's mail gets a real Class 8 armor
+# piece for their job (random purple/blue/green/white).
 GUILD_BATTLE_REWARDS = {
     'win':  [('2002', 0, 300), ('1004', 0, 200)],
     'lose': [('2002', 0, 100), ('1004', 0, 60)],
@@ -28237,6 +28398,7 @@ def _guild_battle_send_reward_mail(char_id, title, context, rewards):
     char = _guild_char_by_id(char_id)
     if not char:
         return False
+    rewards = convert_class_armor_tokens(char, rewards)
     items = [{'itemId': str(item_id), 'count': int(amount), 'quality': int(quality)}
              for item_id, quality, amount in rewards
              if int(amount) > 0 and str(item_id) in ITEM_CONFIG]
@@ -31409,6 +31571,10 @@ def client_handler(conn, addr):
                 if picked_char:
                     picked_char['last_played'] = int(time.time())
                     map101_pick_at = time.monotonic()
+                    try:
+                        migrate_class_armor_tokens(picked_char)
+                    except Exception as armor_error:
+                        print(f"[CLASS ARMOR] migration failed player={picked_char.get('id')}: {armor_error}")
                     print(
                         f"[CHARACTER PICK] id={picked_char.get('id')} name={picked_char.get('name')} "
                         f"level={picked_char.get('level')} map={picked_char.get('map_id')} "
@@ -33082,7 +33248,7 @@ def client_handler(conn, addr):
                 if picked_char and is_current_character_connection(conn, picked_char):
                     with get_character_transaction_lock(picked_char):
                         if store_skill_position(picked_char, skill_id, index_pos):
-                            save_chars(all_accounts_chars)
+                            schedule_character_db_save()
                             print(f"[SKILL POSITION] saved player={picked_char.get('id')} "
                                   f"skill={skill_id} index={index_pos}")
                         else:
@@ -33222,7 +33388,7 @@ def client_handler(conn, addr):
                                                 c.sendall(skill_pkt)
                                         except Exception:
                                             pass
-                                print(f"[SKILL] Broadcast 508 skill={sid} target={tid} from={attacker_id} map={attacker_map}")
+                                debug_log(f"[SKILL] Broadcast 508 skill={sid} target={tid} from={attacker_id} map={attacker_map}")
                             except Exception as e:
                                 print(f"[SKILL] Failed to broadcast 508: {e}")
 
@@ -34155,7 +34321,7 @@ def client_handler(conn, addr):
                                 push_backpack_item_update(send_rpc_push, 5, item)
                                 changed = True
                         if changed:
-                            save_chars(all_accounts_chars)
+                            schedule_character_db_save(urgent=True)
                             sync_char_attrs_rpc(conn, picked_char)
                             send_combat_power_gain_tip(
                                 send_rpc_push, power_before,
@@ -35001,7 +35167,7 @@ def client_handler(conn, addr):
 
                     if bool(picked_char.get('mount_riding', False)) != should_ride:
                         picked_char['mount_riding'] = should_ride
-                        save_chars(all_accounts_chars)
+                        schedule_character_db_save()   # riding flag only: no full write per get-in/get-out
                         # TAG 510 updates CurSpeed locally; while mounted it
                         # is exactly MountData.MaxSp. Dismount restores normal MOV.
                         sync_char_attrs_rpc(conn, picked_char)
@@ -35347,7 +35513,7 @@ def client_handler(conn, addr):
                             print(f"[{stage_label} HIT] rejected downed/nonparticipant/stale attacker={picked_char.get('id')} map={picked_char.get('map_id')}")
                             continue
 
-                        print(f"[COMBAT] accept_damge target={target_id} client_dmg={client_dmg} skill={skill_id} eff={requested_effinfo_id} cri={is_cri}")
+                        debug_log(f"[COMBAT] accept_damge target={target_id} client_dmg={client_dmg} skill={skill_id} eff={requested_effinfo_id} cri={is_cri}")
 
                         # Rank PVP uses a client-created ObjZombiePlayer (not an
                         # online character and not an NPC_INST_MAP entry). Handle
@@ -35951,7 +36117,7 @@ def client_handler(conn, addr):
                                 city_capture_id = None
                                 city_capture_cfg = None
                             stage_label = 'TOWER' if is_tower else 'EQUIP' if is_equipment else 'EXP' if is_exp else 'WORLD'
-                            print(f"[{stage_label} MSG111] target_id={target_id} target_nid={target_nid} map={cur_map} is_stage={is_stage_combat} client_dmg={client_dmg}")
+                            debug_log(f"[{stage_label} MSG111] target_id={target_id} target_nid={target_nid} map={cur_map} is_stage={is_stage_combat} client_dmg={client_dmg}")
 
                             capture_enemy = picked_char.get('_domin_capture_enemy') or {}
                             if (_domin_capture_is_arena(cur_map)
@@ -36751,7 +36917,7 @@ def client_handler(conn, addr):
 
                     advance_missions(picked_char, send_rpc_push, 'level')
                     sync_char_attrs_rpc(conn, picked_char)
-                    save_chars(all_accounts_chars)
+                    schedule_character_db_save(urgent=True)
 
                 if session is not None:
                     ph = encode_sproto([(1, session)]); pf = sproto_pack(ph + encode_sproto([]))
@@ -37199,7 +37365,7 @@ def client_handler(conn, addr):
                         recent_impact_times.append(now_wall)
                         picked_char['street_race_npc_drop_times'] = recent_impact_times
                         picked_char['street_race_npc_drop_count'] = impact_count + 1
-                        save_chars(all_accounts_chars)
+                        schedule_character_db_save()
                         print(f"[STREET RACE] collision NPC drop player={picked_char.get('id')} race={race_copy_id} count={impact_count + 1}/300 cash={cash_drop}")
                 else:
                     print(f"[STREET RACE SECURITY] ignored MSG 298 outside active race player={picked_char.get('id') if picked_char else '-'}")
@@ -38260,7 +38426,7 @@ def client_handler(conn, addr):
                 # It is an RPC request, so it must receive an empty success reply.
                 if picked_char:
                     picked_char['tutorial'] = 1
-                    save_chars(all_accounts_chars)
+                    schedule_character_db_save(urgent=True)
                 print("[TUTORIAL] tutorial_finish acknowledged")
                 if session is not None:
                     ph = encode_sproto([(1, session)]); pf = sproto_pack(ph + encode_sproto([]))
@@ -38275,7 +38441,7 @@ def client_handler(conn, addr):
                         picked_char['completed_tutorials'] = []
                     if func_id not in picked_char['completed_tutorials']:
                         picked_char['completed_tutorials'].append(func_id)
-                        save_chars(all_accounts_chars)
+                        schedule_character_db_save(urgent=True)
                     print(f"[TUTORIAL COMPLETE] func_id={func_id} state={func_state}")
                 if session is not None:
                     ph = encode_sproto([(1, session)]); pf = sproto_pack(ph + encode_sproto([]))
@@ -40333,7 +40499,7 @@ def client_handler(conn, addr):
                             override_pos=list(return_pos))
                         picked_char['pre_copy_map'] = None
                         picked_char['pre_copy_pos'] = None
-                        save_chars(all_accounts_chars)
+                        schedule_character_db_save(urgent=True)
                         print(f"[WILD BOSS] player left scene "
                               f"id={picked_char.get('id')} boss={boss_id} "
                               f"return_map={return_map}")
