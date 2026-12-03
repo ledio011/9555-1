@@ -30285,10 +30285,15 @@ def claim_monthly_card_reward(char, conn, send_rpc_push):
     print(f"[MONTHLY CARD] char={char.get('id')} claimed, days left={char['monthly_card']['days']}")
     return True
 
+def recharge_first_used(char):
+    """True once the character has bought ANY diamond pack: only the very first diamond purchase is x2."""
+    return bool((char or {}).get('recharge_first_done'))
+
+
 def _recharge_rows_for(char):
-    """One Recharge pack per price tier: the 'first recharge x2' row until this character has bought
-    that tier once (char['recharge_first_done']), the normal row after that."""
-    done = set(str(x) for x in (char or {}).get('recharge_first_done', []) or [])
+    """One Recharge pack per price tier: the 'first recharge x2' rows until this character's first
+    diamond purchase (any tier), the normal rows for every tier after that."""
+    used = recharge_first_used(char)
     tiers = {}
     for row in PURCHASE_DATA.values():
         if row.get('type') != 4:
@@ -30299,7 +30304,7 @@ def _recharge_rows_for(char):
         slot['first' if is_first else 'normal'] = row
     rows = []
     for base, slot in tiers.items():
-        pick = slot.get('normal') if base in done else (slot.get('first') or slot.get('normal'))
+        pick = slot.get('normal') if used else (slot.get('first') or slot.get('normal'))
         if pick is None:
             pick = slot.get('first')
         if pick is not None:
@@ -30485,8 +30490,8 @@ def shop_fulfil(char, product, order_id):
     kind = product['kind']
     if kind == 'recharge':
         with get_character_transaction_lock(char):
+            first = product['first'] and not recharge_first_used(char)
             done = char.setdefault('recharge_first_done', [])
-            first = product['first'] and product['base'] not in done
             if product['base'] not in done:
                 done.append(product['base'])
         diamonds = product['first_diamonds'] if first else product['diamonds']
