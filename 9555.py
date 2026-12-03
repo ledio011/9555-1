@@ -26509,16 +26509,7 @@ def _guild_boss_award(record, guild, char_id, reward_sets, notify=True,
             'guildBossRewardKey': source_key
         }
         mails.append(mail_entry)
-        if not save_chars(all_accounts_chars):
-            try:
-                mails.remove(mail_entry)
-            except ValueError:
-                pass
-            claimed.difference_update(new_claims)
-            claims[claim_key] = sorted(claimed)
-            print(f"[GUILD BOSS MAIL] save failed; delivery remains pending player={char_id_int}")
-            return False
-        claims[claim_key] = sorted(claimed)
+        claims[claim_key] = sorted(claimed)  # saved once after the whole payout
         # Push mail_update to any online player so the mail red dot appears
         # immediately without requiring a reconnect.
         push_result = send_push_to_char(char_id_int, 531, build_mail_update(mail_entry))
@@ -26535,30 +26526,21 @@ def _guild_boss_award(record, guild, char_id, reward_sets, notify=True,
         claims[claim_key] = sorted(claimed)
         return False
 
-    # Apply online payouts in memory, persist first, and only then sync the client.
-    try:
-        char_snapshot = copy.deepcopy(char)
-    except Exception as snapshot_error:
-        claimed.difference_update(new_claims)
-        claims[claim_key] = sorted(claimed)
-        print(f"[GUILD BOSS REWARD] deferred; character snapshot failed "
-              f"player={char_id_int}: {snapshot_error}")
-        return False
+    # Grant under the character's lock (the player may be exiting at the same
+    # moment); the whole payout is saved once at the end.
     delivered_by_char = record.setdefault('delivered_rewards', {})
     delivered_before = list(delivered_by_char.get(claim_key, []))
-    grant_item_rewards(char, pending, None, None, save=False)
+    char_lock = get_character_transaction_lock(char)
+    locked = char_lock.acquire(timeout=5.0)
+    try:
+        grant_item_rewards(char, pending, None, None, save=False)
+    finally:
+        if locked:
+            char_lock.release()
     delivered_by_char[claim_key] = delivered_before + [
         [str(item_id), int(quality), int(amount)]
         for item_id, quality, amount in pending
     ]
-    if not save_chars(all_accounts_chars):
-        char.clear()
-        char.update(char_snapshot)
-        delivered_by_char[claim_key] = delivered_before
-        claimed.difference_update(new_claims)
-        claims[claim_key] = sorted(claimed)
-        print(f"[GUILD BOSS REWARD] save failed; delivery remains pending player={char_id_int}")
-        return False
     claims[claim_key] = sorted(claimed)
     push = (lambda tag, data: send_push_to_char(char_id_int, tag, data)) if conn else None
     if conn and online:
@@ -26679,6 +26661,9 @@ def _guild_boss_distribute_rewards_locked(guild, boss_id, record, notify=True, f
         record['stereo_announcement_sent'] = True
         _save_guild_states()
     record['rewards_pending'] = pending
+    if not save_chars(all_accounts_chars):
+        schedule_character_db_save(urgent=True)
+    _save_guild_states()
     print(f"[GUILD BOSS REWARD DONE] boss={boss_id} pending={pending}")
     return not pending
 
@@ -28823,18 +28808,47 @@ def _guild_city_broadcast_result(capture_id, winner):
             (0, _guild_capture_activity_map(now, peer_char))
         ]))
 
+GUILD_BOSS_REWARD_RETRY_DELAY = 60
+GUILD_BOSS_REWARD_RETRIES_RUNNING = set()
+
+
+def _guild_boss_retry_pending_rewards(guild):
+    """Retry unpaid Gang Boss rewards (by mail) on a background thread.
+
+    This used to run inline while building the activity panel, holding
+    GUILD_BOSS_LOCK: right after a kill it paid the whole gang with one full
+    database save per member on the killer's connection, so every Exit click
+    and the auto-exit waited and the killer could time out. The post-kill
+    reward thread gets a head start; only leftovers are retried here.
+    """
+    now = int(time.time())
+    for boss_id, record in list((guild.get('guild_boss_events') or {}).items()):
+        if not (isinstance(record, dict) and record.get('finished')
+                and record.get('rewards_pending')):
+            continue
+        if now - int(record.get('finished_at', 0) or 0) < GUILD_BOSS_REWARD_RETRY_DELAY:
+            continue
+        key = (str(guild.get('id', 0)), str(boss_id), int(record.get('event_start', 0) or 0))
+        with GUILD_BOSS_LOCK:
+            if key in GUILD_BOSS_REWARD_RETRIES_RUNNING:
+                continue
+            GUILD_BOSS_REWARD_RETRIES_RUNNING.add(key)
+
+        def run(boss_id=boss_id, record=record, key=key):
+            try:
+                _guild_boss_distribute_rewards(guild, boss_id, record, force_mail=True)
+            except Exception:
+                traceback.print_exc()
+            finally:
+                with GUILD_BOSS_LOCK:
+                    GUILD_BOSS_REWARD_RETRIES_RUNNING.discard(key)
+        threading.Thread(target=run, daemon=True,
+                         name=f'guild-boss-reward-retry-{key[0]}-{boss_id}').start()
+
+
 def _guild_activity_response(guild=None, char=None):
     if guild:
-        with GUILD_BOSS_LOCK:
-            retry_boss_rewards = False
-            for boss_id, record in (guild.get('guild_boss_events') or {}).items():
-                if (isinstance(record, dict) and record.get('finished')
-                        and record.get('rewards_pending')):
-                    _guild_boss_distribute_rewards(
-                        guild, boss_id, record, force_mail=True)
-                    retry_boss_rewards = True
-            if retry_boss_rewards:
-                _save_guild_states()
+        _guild_boss_retry_pending_rewards(guild)
     return encode_sproto([
         (0, _guild_boss_activity_map(guild, char)),
         (1, _guild_battle_info_bytes(guild, char)),
