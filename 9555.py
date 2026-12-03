@@ -30562,7 +30562,7 @@ def shop_fulfil(char, product, order_id):
 SHOP_INVEST_PRICE = '12.99'
 # BigPackage (sell_type 0) packs sold to every player. Until an id is added here, the pack is only
 # shown/sold to the XMAS test APK. 1/4 = new user packs, 7 = Sales pack, 3 = Christmas pack.
-SHOP_PUBLISHED_PACKS = set()
+SHOP_PUBLISHED_PACKS = {'1', '4', '3'}   # 1 Glory Quarterback 6.50, 4 Power Pack 3.99, 3 Christmas (event only)
 # Packs that, once published, are only sold during their event window.
 SHOP_EVENT_ONLY_PACKS = {'3'}
 SHOP_PACK_NAMES = {'1': 'Glory Quarterback Pack', '4': 'Power Pack', '3': 'Christmas Pack', '7': 'Sales Pack'}
