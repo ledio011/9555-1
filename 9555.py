@@ -30446,7 +30446,7 @@ def shop_product(product_id):
             return {'kind': 'invest', 'pid': pid, 'price': SHOP_INVEST_PRICE, 'name': 'Investment Plan'}
     for package_id, pack in BIG_PACKAGE_DATA.items():
         if pack.get('product_id') == pid and pack.get('sell_type') == 0:
-            price = _shop_money(pack.get('dollor'))
+            price = _shop_money(SHOP_PACK_PRICES.get(package_id) or pack.get('dollor'))
             if price:
                 return {'kind': 'pack', 'pid': pid, 'price': price, 'package_id': package_id,
                         'name': SHOP_PACK_NAMES.get(package_id, 'Special Pack')}
@@ -30565,7 +30565,11 @@ SHOP_INVEST_PRICE = '12.99'
 SHOP_PUBLISHED_PACKS = set()
 # Packs that, once published, are only sold during their event window.
 SHOP_EVENT_ONLY_PACKS = {'3'}
-SHOP_PACK_NAMES = {'1': 'New User Pack', '4': 'New User Pack', '3': 'Christmas Pack', '7': 'Sales Pack'}
+SHOP_PACK_NAMES = {'1': 'Glory Quarterback Pack', '4': 'Power Pack', '3': 'Christmas Pack', '7': 'Sales Pack'}
+# Prices that replace the BigPackageData Dollor column (the APKs show the same prices in the art).
+SHOP_PACK_PRICES = {'1': '6.50', '4': '3.99'}
+# Never shown in the BigSales popup (7 = Sales 14.99, same items as the Christmas pack).
+SHOP_HIDDEN_PACKS = {'7'}
 # The XMAS test APK proves itself with this key (Railway variable SHOP_TEST_KEY). That connection
 # buys directly, without PayPal. Empty = test buying is off.
 SHOP_TEST_KEY = os.environ.get('SHOP_TEST_KEY', '').strip()
@@ -30613,7 +30617,8 @@ def shop_event_live(package_id, now=None):
 def shop_pack_visible(char, package_id, tester, now=None):
     package_id = str(package_id)
     row = BIG_PACKAGE_DATA.get(package_id)
-    if not row or row.get('sell_type') != 0 or not row.get('product_id'):
+    if (not row or row.get('sell_type') != 0 or not row.get('product_id')
+            or package_id in SHOP_HIDDEN_PACKS):
         return False
     if not tester:
         if package_id not in SHOP_PUBLISHED_PACKS:
