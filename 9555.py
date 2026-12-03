@@ -36794,7 +36794,7 @@ def client_handler(conn, addr):
 
                             npc_died = exp_npc_died if is_stage_combat else world_npc_died
                             if npc_died:
-                                print(f"[{stage_label} MSG111] NPC DEAD target_id={target_id} target_nid={target_nid} hp={NPC_HP_MAP[target_id]}")
+                                print(f"[{stage_label} MSG111] NPC DEAD target_id={target_id} target_nid={target_nid} hp={NPC_HP_MAP.get(target_id, 0)}")
                                 if cur_map == '1501':
                                     _guild_battle_record_kill(
                                         picked_char, npc_id=target_nid)
