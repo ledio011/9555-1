@@ -30494,13 +30494,15 @@ def _lucky_spin_roll(grand_allowed):
 # The client (LuckySpin.dll Xmas) opens the gift when the player walks up to the box in the
 # Christmas plaza next to the Gotham spawn and sends op 'xmas' arg 'open' (or 'state').
 XMAS_GIFT_CONFIG = {
-    'start': 1798156800,           # 2026-12-25 00:00 UTC: the plaza and the gift appear for everyone
+    'start': 1798156800,           # 2026-12-25 00:00 UTC: the release APK shows the plaza and gift from here
+                                   # (the server no longer checks it: the box is only visible in the
+                                   # release APK from this date, and the XMAS test APK can open it now)
     'end': 1799107200,             # 2027-01-05 00:00 UTC: the plaza goes, the cafe returns, no more gifts
     'map_id': '109',               # Gotham City
     'daily': True,                 # one gift, then 24 h cooldown from the moment the player opened it
     'cooldown': 24 * 3600,
-    # TESTING: these character names can open the gift before 25 Dec (still once per day).
-    # Remove the names when testing is done.
+    # Not needed any more for opening early (the server has no start-date check); the names are
+    # only reported to the client as test=1.
     'test_names': [],
     # item id, amount ('lv2' = 2 x player level, so Lv.80 -> 160), chance in % (total 100)
     'rewards': [
@@ -30533,20 +30535,15 @@ def _xmas_gift_last_open(char):
 
 
 def _xmas_gift_next(char):
-    """Epoch when this player may open the gift (again): 24 h after their last open,
-    and never before the event starts (testers excepted). 0 = can open now/never opened."""
+    """Epoch when this player may open the gift again: 24 h after their last open.
+    0 = never opened (can open now)."""
     last = _xmas_gift_last_open(char)
-    next_open = last + int(XMAS_GIFT_CONFIG.get('cooldown', 24 * 3600)) if last > 0 else 0
-    if not _xmas_gift_tester(char):
-        next_open = max(next_open, int(XMAS_GIFT_CONFIG['start']))
-    return next_open
+    return last + int(XMAS_GIFT_CONFIG.get('cooldown', 24 * 3600)) if last > 0 else 0
 
 
 def _xmas_gift_ready(char):
     if int(time.time()) >= int(XMAS_GIFT_CONFIG.get('end', 0) or 0) > 0:
         return False                # the event is over (testers too)
-    if int(time.time()) < int(XMAS_GIFT_CONFIG['start']) and not _xmas_gift_tester(char):
-        return False
     if not XMAS_GIFT_CONFIG.get('daily', True):
         return True
     return int(time.time()) >= _xmas_gift_next(char)   # countdown and readiness use the same moment
