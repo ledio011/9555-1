@@ -6321,6 +6321,28 @@ def is_legacy_map_spawn_position(map_id, position):
     return False
 
 
+def stage_position_or_birth(map_id, position):
+    """A stage position inside the stage map's MapInfoData area, else its entry point.
+
+    Copy maps are skipped by is_map_position_within_bounds (world maps only), so
+    a stale city coordinate would otherwise be sent as the stage spawn.
+    """
+    birth = default_map_spawn_position(map_id)
+    try:
+        x, z = int(position[0]), int(position[2])
+        cfg = MAP_CONFIG.get(str(map_id), {})
+        width = int(cfg.get('width', 0) or 0)
+        height = int(cfg.get('height', 0) or 0)
+        if len(position) < 4:
+            return list(birth)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return list(birth)
+    if width > 0 and height > 0 and (abs(x) > width / 2 or abs(z) > height / 2):
+        print(f"[STAGE SPAWN] stale position {list(position)[:4]} outside map={map_id}; using entry {birth}")
+        return list(birth)
+    return [int(value) for value in position[:4]]
+
+
 def is_map_position_within_bounds(map_id, position):
     """Check world-map coordinates against MapInfoData's centered dimensions."""
     cfg = MAP_CONFIG.get(str(map_id), {})
@@ -10497,7 +10519,7 @@ def spawn_equipment_stage_map(conn, map_id, char, map_ready=False, force=False):
     # position is still the lobby position.  The position sent by the map
     # transition becomes authoritative when the client reports map_ready.
     state.setdefault('player_auth_pos', {})[char_id] = list(
-        char.get('pos') or default_map_spawn_position(char.get('map_id')))
+        stage_position_or_birth(map_id, char.get('pos')))
     state.setdefault('player_auth_move_at', {}).setdefault(char_id, time.monotonic())
     char['active_copy_id'] = copy_id
     char['equipment_team_id'] = int(state.get('team_id') or 0)
@@ -16180,6 +16202,15 @@ def spawn_exp_team_stage_map(conn, map_id, char, force=False):
         return False
 
     state.setdefault('char_refs', {})[char_id] = char
+    # The team run was built while members stood in the lobby, so its stored
+    # position is their city spot. The map transition has just placed this
+    # member on the stage: make that the tracked position (as equipment does),
+    # otherwise monsters chase the city spot, hits are rejected as out of range
+    # and a reconnect is sent back to the city coordinates inside the stage.
+    stage_entry_pos = stage_position_or_birth(map_id, char.get('pos'))
+    char['pos'] = list(stage_entry_pos)
+    state.setdefault('player_auth_pos', {})[char_id] = list(stage_entry_pos)
+    state.setdefault('player_auth_move_at', {})[char_id] = time.monotonic()
     ready_connections = state.setdefault('ready_connections', {})
     run_lock = state.setdefault('_kill_lock', threading.RLock())
     with run_lock:
@@ -16407,10 +16438,16 @@ def spawn_map_npcs(conn, map_id, picked_char=None):
                 if member is not None: state['char_refs'][cid]=member; member['exp_stage_state']=state
             picked_char['exp_stage_state']=state
         state.setdefault('char_refs',{})[int(picked_char.get('id',0))]=picked_char
-        state.setdefault('player_auth_pos', {}).setdefault(
-            int(picked_char.get('id', 0)),
-            list(picked_char.get('pos') or default_map_spawn_position(picked_char.get('map_id'))))
-        state.setdefault('player_auth_move_at', {}).setdefault(int(picked_char.get('id', 0)), time.monotonic())
+        # Team runs are created while members are still in the lobby, so the
+        # stored position was their city spot. The map transition just placed
+        # them on the stage: that position is authoritative from now on (same
+        # as equipment stages). Keeping the lobby spot made monsters chase a
+        # phantom, rejected hits as out of range and dropped reconnects off-map.
+        stage_entry_pos = stage_position_or_birth(
+            map_str, picked_char.get('pos'))
+        picked_char['pos'] = list(stage_entry_pos)
+        state.setdefault('player_auth_pos', {})[int(picked_char.get('id', 0))] = list(stage_entry_pos)
+        state.setdefault('player_auth_move_at', {})[int(picked_char.get('id', 0))] = time.monotonic()
         def push(tag,data): exp_send_push(state,tag,data)
         push(629,encode_sproto([(0,state['end_time']),(1,2)])); _send_exp_tag683(push,state,cfg)
         if resuming:
@@ -32517,8 +32554,7 @@ def client_handler(conn, addr):
                     elif equipment_reconnect:
                         if reconnect_type == 1 or requested_map != char_map:
                             stage_pos = equipment_run.get('player_auth_pos', {}).get(reconnect_char_id)
-                            if stage_pos:
-                                picked_char['pos'] = list(stage_pos)
+                            picked_char['pos'] = stage_position_or_birth(char_map, stage_pos)
                             start_map_transition(conn, picked_char, char_map, send_rpc_push,
                                                  override_pos=list(
                                                      picked_char.get('pos')
@@ -32549,8 +32585,7 @@ def client_handler(conn, addr):
                         if reconnect_type == 1 or requested_map != char_map:
                             stage_pos = exp_run.get('player_auth_pos', {}).get(
                                 reconnect_char_id)
-                            if stage_pos:
-                                picked_char['pos'] = list(stage_pos)
+                            picked_char['pos'] = stage_position_or_birth(char_map, stage_pos)
                             start_map_transition(
                                 conn, picked_char, char_map, send_rpc_push,
                                 override_pos=list(
