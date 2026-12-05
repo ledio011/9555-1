@@ -1,3 +1,5 @@
-Banned account Id: 68831582847573
-Reason: Anticheat!
+{
+Banned account Id: 12345678901234
+Reason: Speed hack
 Timer: Permanent
+}
