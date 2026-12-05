@@ -1,5 +1,5 @@
 {
 Banned account Id: 68831582847573
 Reason: Speed hack
-Timer: Permanent
+Timer: 25
 }
