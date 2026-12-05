@@ -23884,6 +23884,150 @@ def is_skill_locked(sid, level, prof, owned_skill_ids=None):
 
 ACCOUNT_STATUS_TOKEN = os.environ.get("ACCOUNT_STATUS_TOKEN", "").strip()
 
+# ------------------------------------------------------------------ ban list
+# banned.txt next to this file (GitHub repo root). One block per ban:
+#     {
+#     Banned account Id: 68831582847573
+#     Reason: Anticheat!
+#     Timer: Permanent
+#     }
+# Id: an account id (or a character id). Reason: shown to the player after "Your account has been banned!".
+# Timer: Permanent, or how many seconds the ban lasts (86400 = 1 day). "2d", "12h", "30m" also work.
+# A timed ban counts from the moment the server first reads it (kept in ban_started.json on the
+# data volume, so redeploys do not restart it) and lifts by itself. Changing the timer restarts it.
+# The file is re-read whenever it changes (a GitHub commit redeploys Railway anyway).
+BANNED_FILE = os.path.join(SCRIPT_DIR, "banned.txt")
+BAN_STARTED_FILE = persistent_state_path("ban_started.json")
+BAN_HEADLINE = "Your account has been banned!"
+_ban_lock = threading.Lock()
+_ban_state = {"mtime": None, "bans": {}, "started": None}
+
+
+def _ban_timer_seconds(value):
+    """'Permanent' / '' / '0' -> 0 (permanent); '3600' seconds; '2d' / '12h' / '30m' also accepted; None when unreadable."""
+    v = str(value or "").strip().lower().replace(" ", "")
+    if v in ("", "0", "permanent", "perm", "forever", "never"):
+        return 0
+    for suffix in ("seconds", "second", "secs", "sec", "days", "day", "hours", "hour", "minutes", "minute", "mins", "min"):
+        if v.endswith(suffix):
+            v = v[:-len(suffix)] + suffix[0]
+            break
+    unit = 1
+    if v[-1:] in ("d", "h", "m", "s"):
+        unit = {"d": 86400, "h": 3600, "m": 60, "s": 1}[v[-1]]
+        v = v[:-1]
+    try:
+        amount = float(v)
+    except ValueError:
+        return None
+    return max(0, int(amount * unit))
+
+
+def _parse_ban_file(text):
+    """{id: {'reason': str, 'timer': str, 'seconds': int}} from the { ... } blocks."""
+    bans = {}
+    for block in re.findall(r"\{(.*?)\}", text, re.S):
+        fields = {}
+        for line in block.splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                fields[key.strip().lower()] = value.strip()
+        ident = next((v for k, v in fields.items() if "id" in k.split() or k.endswith(" id") or k == "id"), "")
+        ident = ident.strip()
+        if not ident.isdigit():
+            print(f"[BAN] ignored block without a numeric Id: {block.strip()[:80]!r}")
+            continue
+        timer = fields.get("timer", "Permanent") or "Permanent"
+        seconds = _ban_timer_seconds(timer)
+        if seconds is None:
+            print(f"[BAN] id={ident}: unreadable Timer {timer!r}, treated as permanent")
+            seconds = 0
+        bans[ident] = {"reason": fields.get("reason", ""), "timer": timer, "seconds": seconds}
+    return bans
+
+
+def _ban_started():
+    if _ban_state["started"] is None:
+        try:
+            with open(BAN_STARTED_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            _ban_state["started"] = data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            _ban_state["started"] = {}
+    return _ban_state["started"]
+
+
+def _save_ban_started():
+    try:
+        tmp = BAN_STARTED_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_ban_state["started"], f)
+        os.replace(tmp, BAN_STARTED_FILE)
+    except OSError as error:
+        print(f"[BAN] could not save {BAN_STARTED_FILE}: {error}")
+
+
+def banned_ids():
+    """{id: ban} from banned.txt, cached until the file changes."""
+    try:
+        mtime = os.path.getmtime(BANNED_FILE)
+    except OSError:
+        mtime = None
+    with _ban_lock:
+        if mtime != _ban_state["mtime"]:
+            bans = {}
+            if mtime is not None:
+                try:
+                    with open(BANNED_FILE, encoding="utf-8-sig") as f:
+                        bans = _parse_ban_file(f.read())
+                except Exception as error:
+                    print(f"[BAN] could not read {BANNED_FILE}: {error}")
+                    return _ban_state["bans"]
+            # remember when each timed ban started (a changed timer starts again)
+            started = _ban_started(); now = int(time.time()); changed = False
+            for ident, ban in bans.items():
+                rec = started.get(ident)
+                if ban["seconds"] > 0 and (not isinstance(rec, dict) or rec.get("timer") != ban["timer"]):
+                    started[ident] = {"since": now, "timer": ban["timer"]}; changed = True
+            if changed:
+                _save_ban_started()
+            _ban_state["mtime"] = mtime
+            _ban_state["bans"] = bans
+            print(f"[BAN] ban list loaded: {len(bans)} banned id(s)")
+        return _ban_state["bans"]
+
+
+def _left_text(secs):
+    d, h, m, sec = secs // 86400, secs // 3600 % 24, secs // 60 % 60, secs % 60
+    if d:
+        return f"{d}d {h}h {m}m"
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m {sec}s"
+    return f"{sec}s"
+
+
+def ban_text_for(ident):
+    """The text a banned account/character sees, or None when it is not (or no longer) banned."""
+    ident = str(ident or "").strip()
+    if not ident or ident == "0":
+        return None
+    ban = banned_ids().get(ident)
+    if ban is None:
+        return None
+    text = BAN_HEADLINE + (" Reason: " + ban["reason"] if ban["reason"] else "")
+    if ban["seconds"] > 0:
+        with _ban_lock:
+            rec = _ban_started().get(ident) or {}
+        left = int(rec.get("since", time.time())) + ban["seconds"] - int(time.time())
+        if left <= 0:
+            return None                       # the timed ban is over
+        text += " Time left: " + _left_text(left)
+    else:
+        text += " (Permanent)"
+    return text
+
 
 def account_has_rewarded_character(account_id):
     """True when any character of this login account (any server area) has
@@ -31137,6 +31281,7 @@ def handle_lucky_spin(picked_char, body, conn, send_rpc_push, conn_id=None):
 
 def client_handler(conn, addr):
     print(f"[+] Connected: {addr}"); acc_id = "0"; picked_char = None; cur_areaId = 0
+    ban_blocked = False          # set once this connection was refused as banned: every later packet is ignored
     global server_session_counter, ALL_CONNECTIONS, MAIL_ID_COUNTER, TEAM_ID_COUNTER, EXP_RUN_COUNTER
     conn_id = id(conn)
     street_race_result_restore_pending = False
@@ -31707,6 +31852,8 @@ def client_handler(conn, addr):
             msg, session = get_val_int(pkg, 0), get_val_int(pkg, 1, None)
             debug_log(f"[RX] MSG={msg} SESSION={session}")
             off = 2 + (struct.unpack("<H", raw[:2])[0] * 2); body = decode_sproto(raw, off)
+            if ban_blocked:
+                continue
             if (invest_trace_count < 20
                     and time.monotonic() < invest_trace_until):
                 invest_trace_count += 1
@@ -31805,6 +31952,20 @@ def client_handler(conn, addr):
             elif msg == 4: # login
                 acc_id = body.get(1, b"").decode('utf-8') if isinstance(body.get(1), bytes) else str(body.get(1))
                 sid = get_val_int(body, 5, 1); cur_areaId = str(get_area_id(sid))
+                ban_text = ban_text_for(acc_id)
+                if ban_text is not None:
+                    # The ban text shows as a red notice; login type 0 sends the client back to
+                    # the login screen and stops its auto-reconnect.
+                    print(f"[BAN] refused login account={acc_id} addr={addr}")
+                    ban_blocked = True
+                    send_rpc_push(529, encode_sproto([(0, ban_text), (1, True)]))
+                    resp = encode_sproto([
+                        (0, int(time.time())), (1, "1.012.017"),
+                        (2, str(RESOURCE_DATA_VERSION)), (3, 0)
+                    ])
+                    ph = encode_sproto([(1, session)]); pf = sproto_pack(ph + resp)
+                    conn.sendall(struct.pack(">H", len(pf)) + pf)
+                    continue
                 # sync_common_data: serverTime(0), time_offset(2), func_info(9), pvp_scale(4), seed(12), server_level(13), start_time(14)
                 resp = encode_sproto([
                     (0, int(time.time())), (1, "1.012.017"),
@@ -31846,6 +32007,16 @@ def client_handler(conn, addr):
 
             elif msg == 105: # character_pick
                 char_id = get_val_int(body, 0)
+                ban_text = ban_text_for(char_id) or ban_text_for(acc_id)
+                if ban_text is not None:
+                    # errno 0: the client says "Please try later" and returns to the login screen
+                    print(f"[BAN] refused character={char_id} account={acc_id} addr={addr}")
+                    ban_blocked = True
+                    send_rpc_push(529, encode_sproto([(0, ban_text), (1, True)]))
+                    resp = encode_sproto([(0, 0)])
+                    ph = encode_sproto([(1, session)]); pf = sproto_pack(ph + resp)
+                    conn.sendall(struct.pack(">H", len(pf)) + pf)
+                    continue
                 picked_char = next((c for c in get_account_chars(all_accounts_chars, cur_areaId, acc_id) if c['id'] == char_id), None)
                 char_id = picked_char.get('id', 0)
                 if picked_char:
