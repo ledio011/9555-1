@@ -23885,7 +23885,7 @@ def is_skill_locked(sid, level, prof, owned_skill_ids=None):
 ACCOUNT_STATUS_TOKEN = os.environ.get("ACCOUNT_STATUS_TOKEN", "").strip()
 
 # ------------------------------------------------------------------ ban list
-# banned.txt next to this file (GitHub repo root). One block per ban:
+# banned.txt in the GitHub repo (ledio011/9555-1, branch main). One block per ban:
 #     {
 #     Banned account Id: 68831582847573
 #     Reason: Anticheat!
@@ -23893,14 +23893,29 @@ ACCOUNT_STATUS_TOKEN = os.environ.get("ACCOUNT_STATUS_TOKEN", "").strip()
 #     }
 # Id: an account id (or a character id). Reason: shown to the player after "Your account has been banned!".
 # Timer: Permanent, or how many seconds the ban lasts (86400 = 1 day). "2d", "12h", "30m" also work.
-# A timed ban counts from the moment the server first reads it (kept in ban_started.json on the
-# data volume, so redeploys do not restart it) and lifts by itself. Changing the timer restarts it.
-# The file is re-read whenever it changes (a GitHub commit redeploys Railway anyway).
+#
+# The server reads banned.txt straight from GitHub every BAN_REFRESH_SECONDS, so a ban works within a
+# minute without a redeploy (set Railway "Watch Paths" so banned.txt changes do not redeploy).
+# A newly banned player who is online is disconnected and sees the ban text.
+# A timed ban counts from the moment the server first reads it (kept in ban_started.json on the data
+# volume, so restarts do not reset it). When it ends the server deletes its block from banned.txt on
+# GitHub (needs BAN_GITHUB_TOKEN, or GITHUB_BACKUP_TOKEN when that token can write to this repository).
+# Changing a ban's Timer starts it again. Without GitHub access the deployed banned.txt is used.
 BANNED_FILE = os.path.join(SCRIPT_DIR, "banned.txt")
 BAN_STARTED_FILE = persistent_state_path("ban_started.json")
 BAN_HEADLINE = "Your account has been banned!"
+BAN_GITHUB_REPO = os.environ.get("BAN_GITHUB_REPO", "ledio011/9555-1").strip()
+BAN_GITHUB_BRANCH = os.environ.get("BAN_GITHUB_BRANCH", "main").strip()
+BAN_GITHUB_PATH = os.environ.get("BAN_GITHUB_PATH", "banned.txt").strip()
+BAN_GITHUB_API = os.environ.get("BAN_GITHUB_API", "https://api.github.com").strip().rstrip("/")
+BAN_REFRESH_SECONDS = 60                  # 120 without a token (GitHub allows 60 anonymous reads an hour)
 _ban_lock = threading.Lock()
-_ban_state = {"mtime": None, "bans": {}, "started": None}
+_ban_state = {"text": None, "sha": None, "source": "", "bans": {}, "started": None}
+
+
+def _ban_github_token():
+    return (os.environ.get("BAN_GITHUB_TOKEN", "").strip()
+            or os.environ.get("GITHUB_BACKUP_TOKEN", "").strip())
 
 
 def _ban_timer_seconds(value):
@@ -23924,16 +23939,16 @@ def _ban_timer_seconds(value):
 
 
 def _parse_ban_file(text):
-    """{id: {'reason': str, 'timer': str, 'seconds': int}} from the { ... } blocks."""
+    """{id: {'reason', 'timer', 'seconds', 'span'}} from the { ... } blocks ('span' = where the block is in the text)."""
     bans = {}
-    for block in re.findall(r"\{(.*?)\}", text, re.S):
+    for match in re.finditer(r"\{(.*?)\}", text or "", re.S):
+        block = match.group(1)
         fields = {}
         for line in block.splitlines():
             key, sep, value = line.partition(":")
             if sep:
                 fields[key.strip().lower()] = value.strip()
-        ident = next((v for k, v in fields.items() if "id" in k.split() or k.endswith(" id") or k == "id"), "")
-        ident = ident.strip()
+        ident = next((v for k, v in fields.items() if k == "id" or k.endswith(" id")), "").strip()
         if not ident.isdigit():
             print(f"[BAN] ignored block without a numeric Id: {block.strip()[:80]!r}")
             continue
@@ -23942,7 +23957,8 @@ def _parse_ban_file(text):
         if seconds is None:
             print(f"[BAN] id={ident}: unreadable Timer {timer!r}, treated as permanent")
             seconds = 0
-        bans[ident] = {"reason": fields.get("reason", ""), "timer": timer, "seconds": seconds}
+        bans[ident] = {"reason": fields.get("reason", ""), "timer": timer, "seconds": seconds,
+                       "span": match.span()}
     return bans
 
 
@@ -23967,33 +23983,42 @@ def _save_ban_started():
         print(f"[BAN] could not save {BAN_STARTED_FILE}: {error}")
 
 
+def _ban_set_text(text, sha, source):
+    """Install a new banned.txt text (call with _ban_lock held). Starts timers of new timed bans and
+    forgets timers of bans that are no longer in the file."""
+    bans = _parse_ban_file(text)
+    started = _ban_started(); now = int(time.time()); changed = False
+    for ident, ban in bans.items():
+        rec = started.get(ident)
+        if ban["seconds"] > 0 and (not isinstance(rec, dict) or rec.get("timer") != ban["timer"]):
+            started[ident] = {"since": now, "timer": ban["timer"]}; changed = True
+    for ident in [k for k in started if k not in bans or bans[k]["seconds"] == 0]:
+        del started[ident]; changed = True
+    if changed:
+        _save_ban_started()
+    if text != _ban_state["text"]:
+        print(f"[BAN] ban list loaded from {source}: {len(bans)} banned id(s)")
+    _ban_state.update(text=text, sha=sha, source=source, bans=bans)
+
+
+def _ban_left(ident, ban):
+    """Seconds left of a timed ban (call with _ban_lock held); None for a permanent ban."""
+    if ban["seconds"] <= 0:
+        return None
+    rec = _ban_started().get(ident) or {}
+    return int(rec.get("since", time.time())) + ban["seconds"] - int(time.time())
+
+
 def banned_ids():
-    """{id: ban} from banned.txt, cached until the file changes."""
-    try:
-        mtime = os.path.getmtime(BANNED_FILE)
-    except OSError:
-        mtime = None
+    """{id: ban} currently in force-or-expired (expired ones are skipped by ban_text_for)."""
     with _ban_lock:
-        if mtime != _ban_state["mtime"]:
-            bans = {}
-            if mtime is not None:
-                try:
-                    with open(BANNED_FILE, encoding="utf-8-sig") as f:
-                        bans = _parse_ban_file(f.read())
-                except Exception as error:
-                    print(f"[BAN] could not read {BANNED_FILE}: {error}")
-                    return _ban_state["bans"]
-            # remember when each timed ban started (a changed timer starts again)
-            started = _ban_started(); now = int(time.time()); changed = False
-            for ident, ban in bans.items():
-                rec = started.get(ident)
-                if ban["seconds"] > 0 and (not isinstance(rec, dict) or rec.get("timer") != ban["timer"]):
-                    started[ident] = {"since": now, "timer": ban["timer"]}; changed = True
-            if changed:
-                _save_ban_started()
-            _ban_state["mtime"] = mtime
-            _ban_state["bans"] = bans
-            print(f"[BAN] ban list loaded: {len(bans)} banned id(s)")
+        if _ban_state["text"] is None:            # nothing from GitHub yet: the deployed copy
+            try:
+                with open(BANNED_FILE, encoding="utf-8-sig") as f:
+                    local = f.read()
+            except OSError:
+                local = ""
+            _ban_set_text(local, None, "deployed banned.txt")
         return _ban_state["bans"]
 
 
@@ -24017,16 +24042,155 @@ def ban_text_for(ident):
     if ban is None:
         return None
     text = BAN_HEADLINE + (" Reason: " + ban["reason"] if ban["reason"] else "")
-    if ban["seconds"] > 0:
-        with _ban_lock:
-            rec = _ban_started().get(ident) or {}
-        left = int(rec.get("since", time.time())) + ban["seconds"] - int(time.time())
-        if left <= 0:
-            return None                       # the timed ban is over
-        text += " Time left: " + _left_text(left)
-    else:
-        text += " (Permanent)"
-    return text
+    with _ban_lock:
+        left = _ban_left(ident, ban)
+    if left is None:
+        return text + " (Permanent)"
+    if left <= 0:
+        return None                       # the timed ban is over
+    return text + " Time left: " + _left_text(left)
+
+
+def _ban_github_request(method="GET", payload=None):
+    token = _ban_github_token()
+    url = (f"{BAN_GITHUB_API}/repos/{BAN_GITHUB_REPO}/contents/"
+           f"{urllib.parse.quote(BAN_GITHUB_PATH, safe='/')}")
+    if method == "GET":
+        url += "?" + urllib.parse.urlencode({"ref": BAN_GITHUB_BRANCH})
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+               "User-Agent": "9555-server-banlist"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, method=method, headers=headers)
+    with urllib.request.urlopen(request, timeout=20) as response:
+        body = response.read()
+    return json.loads(body.decode("utf-8")) if body else {}
+
+
+def _ban_refresh_from_github():
+    """Fetch banned.txt from GitHub. True when it was read."""
+    try:
+        info = _ban_github_request()
+        text = base64.b64decode(info.get("content", "")).decode("utf-8-sig")
+        sha = info.get("sha")
+    except urllib.error.HTTPError as error:
+        if error.code == 404:                 # no banned.txt in the repository: nobody is banned
+            text, sha = "", None
+        else:
+            print(f"[BAN] GitHub read failed: HTTP {error.code}")
+            return False
+    except Exception as error:
+        print(f"[BAN] GitHub read failed: {error}")
+        return False
+    with _ban_lock:
+        _ban_set_text(text, sha, "GitHub")
+    return True
+
+
+def _ban_remove_expired():
+    """Delete the blocks of finished timed bans from banned.txt on GitHub."""
+    with _ban_lock:
+        text, sha, bans = _ban_state["text"], _ban_state["sha"], _ban_state["bans"]
+        if text is None or not sha or _ban_state["source"] != "GitHub":
+            return
+        done = [(ident, ban) for ident, ban in bans.items()
+                if ban["seconds"] > 0 and (_ban_left(ident, ban) or 0) <= 0]
+    if not done:
+        return
+    if not _ban_github_token():
+        if not _ban_state.get("warned_token"):
+            _ban_state["warned_token"] = True
+            print("[BAN] finished bans stay in banned.txt: set BAN_GITHUB_TOKEN in Railway to remove them")
+        return
+    new_text = text
+    for ident, ban in sorted(done, key=lambda d: d[1]["span"][0], reverse=True):
+        start, end = ban["span"]
+        while end < len(new_text) and new_text[end] in " \t":
+            end += 1
+        if new_text.startswith("\r\n", end):
+            end += 2
+        elif new_text.startswith("\n", end):
+            end += 1
+        if new_text.startswith("\r\n", end) or new_text.startswith("\n", end):      # the blank line after it
+            end += 2 if new_text.startswith("\r\n", end) else 1
+        new_text = new_text[:start] + new_text[end:]
+    ids = ", ".join(ident for ident, _ban in done)
+    try:
+        result = _ban_github_request("PUT", {
+            "message": f"Ban ended: {ids}",
+            "content": base64.b64encode(new_text.encode("utf-8")).decode("ascii"),
+            "sha": sha, "branch": BAN_GITHUB_BRANCH,
+        })
+        new_sha = (result.get("content") or {}).get("sha")
+    except urllib.error.HTTPError as error:
+        # 409/422: banned.txt was edited meanwhile; the next refresh reads it and tries again
+        print(f"[BAN] could not remove finished ban(s) {ids}: HTTP {error.code}")
+        return
+    except Exception as error:
+        print(f"[BAN] could not remove finished ban(s) {ids}: {error}")
+        return
+    with _ban_lock:
+        if _ban_state["sha"] == sha:
+            _ban_set_text(new_text, new_sha, "GitHub")
+    print(f"[BAN] finished ban(s) removed from GitHub banned.txt: {ids}")
+
+
+def _ban_account_of(char_id):
+    try:
+        for area_accounts in list(all_accounts_chars.values()):
+            if not isinstance(area_accounts, dict):
+                continue
+            for account_id, chars in list(area_accounts.items()):
+                for c in list(chars or []):
+                    if isinstance(c, dict) and c.get("id") == char_id:
+                        return account_id
+    except RuntimeError:
+        pass
+    return None
+
+
+_ban_kicked = set()             # id() of sockets already told to go
+
+
+def _ban_kick_online():
+    """Disconnect online players who are banned now; their reconnect is refused with the ban text."""
+    for char_id, entry in list(ALL_CONNECTIONS.items()):
+        try:
+            conn = entry[0]
+        except (TypeError, IndexError):
+            continue
+        if id(conn) in _ban_kicked:
+            continue
+        text = ban_text_for(char_id) or ban_text_for(_ban_account_of(char_id))
+        if text is None:
+            continue
+        print(f"[BAN] disconnecting online player character={char_id}")
+        _ban_kicked.add(id(conn))
+        send_rpc_push_safe(conn, 529, encode_sproto([(0, text), (1, True)]))
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def _ban_worker():
+    while True:
+        try:
+            if _ban_refresh_from_github():
+                _ban_remove_expired()
+            _ban_kick_online()
+        except Exception as error:
+            print(f"[BAN] worker error: {error}")
+        time.sleep(BAN_REFRESH_SECONDS if _ban_github_token() else 2 * BAN_REFRESH_SECONDS)
+
+
+def start_ban_worker():
+    print(f"[BAN] reading {BAN_GITHUB_REPO}/{BAN_GITHUB_PATH} every {BAN_REFRESH_SECONDS}s; "
+          f"auto-remove finished bans: {'on' if _ban_github_token() else 'off (no BAN_GITHUB_TOKEN)'}")
+    threading.Thread(target=_ban_worker, daemon=True, name="ban-list").start()
 
 
 def account_has_rewarded_character(account_id):
@@ -42707,6 +42871,7 @@ def start_server():
     server.listen(20)
     print(f"GAME SERVER 9555 READY ON PORT {PORT}")
     start_github_backup_worker()
+    start_ban_worker()
     _restore_guild_dance_speaker_timers()
     threading.Thread(target=_guild_boss_scheduler_loop, daemon=True).start()
     RepeatingTask(1.0, _guild_battle_tick).start()
