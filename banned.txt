@@ -1,4 +1,4 @@
-{
+{ #pass 330139849156
 Banned account Id: 68831582847573
 Reason: Speed hack
 Timer: 30d
