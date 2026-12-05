@@ -17584,6 +17584,74 @@ def restore_lost_equipment_once(picked_char):
     return True
 
 
+def equipment_job(item_id):
+    """Profession that may wear this equipment (-1 = every profession).
+
+    EquipData marks every weapon Job=-1; a weapon's profession is its
+    WeaponType (0 XD, 1 QJ, 2 NQS). Treating -1 as "anyone" let a player
+    equip another class's weapon from the new-item popup, and the client then
+    shows the weapon slot as empty.
+    """
+    cfg = EQUIP_CONFIG.get(str(item_id), {})
+    try:
+        job = int(cfg.get('job', -1))
+        if job == -1 and int(cfg.get('position', -1)) == 0:
+            job = int(cfg.get('weapon_type', -1))
+    except (TypeError, ValueError):
+        return -1
+    return job
+
+
+def fix_wrong_class_equipment(picked_char):
+    """Unequip other-profession equipment and re-equip the best own-class item."""
+    prof = int(picked_char.get('prof', 0))
+    equipped_now = picked_char.get('equipped_equip') or []
+    if all(equipment_job(item.get('id')) in (-1, prof) for item in equipped_now):
+        return False
+    moved, equipped_ids = [], []
+    with get_character_transaction_lock(picked_char):
+        ensure_backpack_state(picked_char)
+        bag = picked_char['equip_inventory']
+        equipped = picked_char['equipped_equip']
+        char_level = int(picked_char.get('level', 1))
+        for item in list(equipped):
+            if equipment_job(item.get('id')) in (-1, prof):
+                continue
+            if len(bag) >= 100:
+                print(f"[EQUIP REPAIR] bag full, kept player={picked_char.get('id')} item={item.get('id')}")
+                continue
+            position = int(EQUIP_CONFIG.get(str(item.get('id', '')), {}).get('position', -1))
+            subtype = equipment_subtype(item)
+            equipped.remove(item)
+            bag.append(item)
+            moved.append(str(item.get('id')))
+            candidates = []
+            for entry in bag:
+                entry_id = str(entry.get('id', ''))
+                cfg = EQUIP_CONFIG.get(entry_id, {})
+                item_cfg = ITEM_CONFIG.get(entry_id, {})
+                if (int(item_cfg.get('type', -1)) != 2 or not cfg
+                        or int(cfg.get('position', -1)) != position
+                        or equipment_job(entry_id) not in (-1, prof)
+                        or max(int(item_cfg.get('level', 0)), int(cfg.get('lv', 0))) > char_level):
+                    continue
+                candidates.append(entry)
+            if not candidates:
+                continue
+            best = max(candidates, key=lambda entry: (
+                int(EQUIP_CONFIG.get(str(entry.get('id', '')), {}).get('class', 0)),
+                int(entry.get('quality', 0)), int(entry.get('level', 0))))
+            bag.remove(best)
+            if 0 <= subtype < 6:
+                best['level'] = equipment_enhance_levels(picked_char).get(subtype, 0)
+            equipped.append(best)
+            equipped_ids.append(str(best.get('id')))
+        if moved:
+            save_chars(all_accounts_chars)
+    print(f"[EQUIP REPAIR] player={picked_char.get('id')} unequipped={moved} equipped={equipped_ids}")
+    return bool(moved)
+
+
 def resync_equipment_view(picked_char, send_rpc_push):
     """Make the APK's equipment bag (0) and equipped pack (1) match the server exactly.
 
@@ -32412,6 +32480,7 @@ def client_handler(conn, addr):
                     send_rpc_push(692, video_reward_sync_payload(picked_char))
 
                     restore_lost_equipment_once(picked_char)
+                    fix_wrong_class_equipment(picked_char)
                     # Sync every player bag through its client-owned container
                     # protocol: item 611, equipment 592, badge 604, fashion 616.
                     sync_all_backpacks(picked_char, send_rpc_push)
@@ -34257,7 +34326,7 @@ def client_handler(conn, addr):
                                 item_cfg = ITEM_CONFIG.get(item_id, {})
                                 equip_cfg = EQUIP_CONFIG.get(item_id, {})
                                 minimum_level = max(int(item_cfg.get('level', 0)), int(equip_cfg.get('lv', 0)))
-                                required_job = int(equip_cfg.get('job', -1))
+                                required_job = equipment_job(item_id)
                                 position = int(equip_cfg.get('position', -1))
                                 if (int(item_cfg.get('type', -1)) == 2 and equip_cfg
                                         and 0 <= position < 6
@@ -34575,7 +34644,7 @@ def client_handler(conn, addr):
                             target_cfg = EQUIP_CONFIG.get(target_id, {})
                             source_subtype = equipment_subtype(source_item)
                             target_subtype = equipment_subtype(target_item)
-                            target_job = int(target_cfg.get('job', -1)) if target_cfg else -1
+                            target_job = equipment_job(target_id) if target_cfg else -1
                             target_level = max(0, int(target_item.get('level', 0)))
                             source_parm = list(source_item.get('parm') or [0] * 8)
                             source_parm.extend([0] * (8 - len(source_parm)))
