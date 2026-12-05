@@ -23908,6 +23908,7 @@ BAN_GITHUB_REPO = os.environ.get("BAN_GITHUB_REPO", "ledio011/9555-1").strip()
 BAN_GITHUB_BRANCH = os.environ.get("BAN_GITHUB_BRANCH", "main").strip()
 BAN_GITHUB_PATH = os.environ.get("BAN_GITHUB_PATH", "banned.txt").strip()
 BAN_GITHUB_API = os.environ.get("BAN_GITHUB_API", "https://api.github.com").strip().rstrip("/")
+BAN_GITHUB_RAW = os.environ.get("BAN_GITHUB_RAW", "https://raw.githubusercontent.com").strip().rstrip("/")
 BAN_REFRESH_SECONDS = 60                  # 120 without a token (GitHub allows 60 anonymous reads an hour)
 _ban_lock = threading.Lock()
 _ban_state = {"text": None, "sha": None, "source": "", "bans": {}, "started": None}
@@ -24051,8 +24052,8 @@ def ban_text_for(ident):
     return text + " Time left: " + _left_text(left)
 
 
-def _ban_github_request(method="GET", payload=None):
-    token = _ban_github_token()
+def _ban_github_request(method="GET", payload=None, use_token=True):
+    token = _ban_github_token() if use_token else ""
     url = (f"{BAN_GITHUB_API}/repos/{BAN_GITHUB_REPO}/contents/"
            f"{urllib.parse.quote(BAN_GITHUB_PATH, safe='/')}")
     if method == "GET":
@@ -24070,23 +24071,51 @@ def _ban_github_request(method="GET", payload=None):
     return json.loads(body.decode("utf-8")) if body else {}
 
 
+def _ban_read_problem(text):
+    """Print a read problem once (not every minute)."""
+    if _ban_state.get("problem") != text:
+        _ban_state["problem"] = text
+        if text:
+            print(f"[BAN] {text}")
+
+
 def _ban_refresh_from_github():
-    """Fetch banned.txt from GitHub. True when it was read."""
+    """Fetch banned.txt from GitHub: the API with the token, then the API without it, then the raw file.
+    True when it was read."""
+    errors = []
+    for use_token in ([True, False] if _ban_github_token() else [False]):
+        who = "with BAN_GITHUB_TOKEN" if use_token else "without token"
+        try:
+            info = _ban_github_request(use_token=use_token)
+            text = base64.b64decode(info.get("content", "")).decode("utf-8-sig")
+            sha = info.get("sha")
+        except urllib.error.HTTPError as error:
+            if error.code == 404 and not use_token:     # really no banned.txt in the repository: nobody is banned
+                text, sha = "", None
+            else:
+                errors.append(f"{who}: HTTP {error.code}")
+                continue
+        except Exception as error:
+            errors.append(f"{who}: {error}")
+            continue
+        _ban_read_problem("GitHub token refused (" + errors[0] + "); bans are read without it and "
+                          "finished bans are not removed - check BAN_GITHUB_TOKEN" if errors else "")
+        with _ban_lock:
+            _ban_set_text(text, sha, "GitHub" if use_token else "GitHub (no token)")
+        return True
+    # the raw file: no rate limit, can lag a few minutes behind an edit
     try:
-        info = _ban_github_request()
-        text = base64.b64decode(info.get("content", "")).decode("utf-8-sig")
-        sha = info.get("sha")
-    except urllib.error.HTTPError as error:
-        if error.code == 404:                 # no banned.txt in the repository: nobody is banned
-            text, sha = "", None
-        else:
-            print(f"[BAN] GitHub read failed: HTTP {error.code}")
-            return False
+        url = (f"{BAN_GITHUB_RAW}/{BAN_GITHUB_REPO}/{urllib.parse.quote(BAN_GITHUB_BRANCH)}/"
+               f"{urllib.parse.quote(BAN_GITHUB_PATH, safe='/')}?t={int(time.time())}")
+        request = urllib.request.Request(url, headers={"User-Agent": "9555-server-banlist", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            text = response.read().decode("utf-8-sig")
     except Exception as error:
-        print(f"[BAN] GitHub read failed: {error}")
+        _ban_read_problem("GitHub read failed (" + "; ".join(errors + [f"raw: {error}"]) + "); still using the last ban list")
         return False
+    _ban_read_problem("GitHub API read failed (" + "; ".join(errors) + "); using the raw file")
     with _ban_lock:
-        _ban_set_text(text, sha, "GitHub")
+        _ban_set_text(text, None, "GitHub (raw)")
     return True
 
 
