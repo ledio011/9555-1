@@ -1,5 +1,3 @@
-{
 Banned account Id: 68831582847573
 Reason: Anticheat!
 Timer: Permanent
-}
